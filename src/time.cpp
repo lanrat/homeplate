@@ -52,7 +52,21 @@ void ntpSync(void *parameter)
         waitForWiFi();
         Serial.printf("[TIME] Syncing RTC to NTP (attempt %d/%d)\n", retryCount + 1, MAX_NTP_RETRIES);
         timeClient.begin();
-        if (!timeClient.forceUpdate())
+        bool updated;
+        if (retryCount == 0 && !plateCfg.alwaysOn)
+        {
+            // Hold the wake for the first attempt (DNS + forceUpdate()): a
+            // timer wake's sleep floor can be only a few seconds, and sleeping
+            // mid-sync skips the drift correction until the next resync boot.
+            // Taken after waitForWiFi() so the hold time stays bounded.
+            WakeLock lock("ntp", 15);
+            updated = timeClient.forceUpdate();
+        }
+        else
+        {
+            updated = timeClient.forceUpdate();
+        }
+        if (!updated)
         {
             retryCount++;
             Serial.printf("[TIME] NTP Sync failed\n");

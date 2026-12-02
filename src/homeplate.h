@@ -318,6 +318,7 @@ void startActivitiesTask();
 bool stopActivity();
 void sleepTask();
 void delaySleep(uint seconds);
+void sleepOnMQTTSubscribed();
 
 /*
  * Wake locks
@@ -398,6 +399,15 @@ private:
 
 // Sleep
 #define SLEEP_TIMEOUT_SEC 15
+// Floor for timer wakes with MQTT: how long to stay up after the broker has
+// acknowledged the subscriptions made on connect, for retained Home Assistant
+// commands to arrive (brokers may send them just before or after the SUBACK).
+// Without MQTT it counts from when sleepTask() runs, after WiFi connects.
+// Nobody is in front of the screen on a timer wake, and in-flight work is
+// covered by wake locks and the MQTT ACK wait. See sleepTask().
+#ifndef SLEEP_TIMER_WAKE_GRACE_SEC
+#define SLEEP_TIMER_WAKE_GRACE_SEC 3
+#endif
 #define MAX_REFRESH_SEC 60*60*24 // 1 day
 // Shortest refresh cadence honored in always-on mode. Comfortably above
 // MIN_ACTIVITY_RESTART_SECS, whose debounce would otherwise silently drop the
