@@ -1,10 +1,38 @@
 #include "homeplate.h"
+#include "sleep_floor.h"
 
 #define uS_TO_S_FACTOR 1000000ULL // Conversion factor for micro seconds to seconds
 #define SLEEP_TASK_PRIORITY 1
 #define TOUCHPAD_WAKE_MASK (int64_t(1) << GPIO_NUM_34)
 
-static unsigned long sleepTime;
+static volatile unsigned long sleepTime;
+
+// Sleep deadline state shared by the sleep task, delaySleep() (input task,
+// MQTT client task, activity callers) and sleepOnMQTTSubscribed() (MQTT client
+// task). Every read-modify-write of sleepTime and of the fields below happens
+// under sleepMux, so a tap's delaySleep() cannot be overwritten by a lower
+// timer-wake deadline computed just before it.
+static portMUX_TYPE sleepMux = portMUX_INITIALIZER_UNLOCKED;
+static bool timerFloorArmed = false; // timer wake, waiting for the MQTT subscriptions
+static bool subscribedSeen = false;  // MQTT subscriptions acknowledged this wake
+static unsigned long subscribedAt;   // millis() of that acknowledgement
+static bool sleepRequested = false;  // delaySleep() called this wake
+static unsigned long requestedUntil; // latest delaySleep() target
+
+// Lower the timer-wake floor if it is armed and the subscriptions are in.
+// Call with sleepMux held. Returns true when sleepTime was lowered.
+static bool applyTimerFloorLocked()
+{
+    if (!timerFloorArmed || !subscribedSeen)
+        return false;
+    timerFloorArmed = false;
+    uint32_t target;
+    if (!sleepFloorShortenedDeadline(sleepTime, subscribedAt, SLEEP_TIMER_WAKE_GRACE_SEC,
+                                     sleepRequested, requestedUntil, &target))
+        return false;
+    sleepTime = target;
+    return true;
+}
 uint32_t sleepDuration = 0; // set from plateCfg at boot
 uint32_t sleepRefresh = 0;
 
@@ -77,21 +105,42 @@ void gotoSleepNow()
         i2cEnd();
     #endif
 
-    Serial.printf("[SLEEP] entering sleep for %u seconds (%u min)\n\n\n", safeSleepDuration, safeSleepDuration / 60);
+    Serial.printf("[SLEEP] entering sleep for %u seconds (%u min), awake %lu ms\n\n\n", safeSleepDuration, safeSleepDuration / 60, millis());
     vTaskDelay(50 / portTICK_PERIOD_MS);
     esp_deep_sleep_start(); // Put ESP32 into deep sleep. Program stops here.
 }
 
+// Wraparound-safe "has the deadline passed?". millis() rolls over every ~49
+// days; before always-on the device rebooted every sleep cycle so it could
+// never get there, but an externally-powered device now can. Casting the
+// unsigned difference to int32_t treats it as a signed delta — positive means
+// the deadline is behind us. Same approach as the wake lock expiry check.
+static bool deadlinePassed(unsigned long deadline)
+{
+    return (int32_t)(millis() - deadline) >= 0;
+}
+
 void delaySleep(uint seconds)
 {
-    unsigned long timeLeft = sleepTime - millis();
+    int32_t ms = (int32_t)(seconds * SECOND);
+    bool delayed = false;
+    taskENTER_CRITICAL(&sleepMux);
+    unsigned long now = millis();
+    unsigned long until = now + ms;
+    // Remember the request so a later timer-wake floor never cuts it short.
+    if (!sleepRequested || (int32_t)(until - requestedUntil) > 0)
+        requestedUntil = until;
+    sleepRequested = true;
     // if the bumped time is farther in the future than our current sleep time
-    int ms = seconds * SECOND;
+    int32_t timeLeft = (int32_t)(sleepTime - now);
     if (ms > timeLeft)
     {
-        Serial.printf("[SLEEP] delaying sleep for %u seconds\n", seconds);
-        sleepTime = ms + millis();
+        sleepTime = until;
+        delayed = true;
     }
+    taskEXIT_CRITICAL(&sleepMux);
+    if (delayed)
+        Serial.printf("[SLEEP] delaying sleep for %u seconds\n", seconds);
 }
 
 void checkSleep(void *parameter)
@@ -100,7 +149,7 @@ void checkSleep(void *parameter)
     {
         printDebug("[SLEEP] sleep loop..");
         // check the sleep time
-        while (sleepTime > millis())
+        while (!deadlinePassed(sleepTime))
         {
             vTaskDelay(SECOND / portTICK_PERIOD_MS);
         }
@@ -109,6 +158,46 @@ void checkSleep(void *parameter)
         if (anyWakeLocksHeld())
         {
             vTaskDelay(SECOND / portTICK_PERIOD_MS);
+            continue;
+        }
+
+        if (plateCfg.alwaysOn)
+        {
+            // Never deep-sleep. Re-run the default activity on the cadence the
+            // sleep duration would have used, and leave WiFi and MQTT up so
+            // commands from Home Assistant apply immediately instead of at the
+            // next wake — which is the whole point of the mode.
+            waitForOTA();
+            uint32_t period = getSleepDuration();
+            if (period == 0)
+            {
+                period = (uint32_t)plateCfg.sleepMinutes * 60;
+            }
+            // Floor the cadence. A zero period would re-arm the deadline to
+            // "now" and spin this task, and anything under
+            // MIN_ACTIVITY_RESTART_SECS is silently swallowed by the debounce
+            // in runActivities — so a short MQTT `refresh` would look like it
+            // did nothing at all. Deep sleep never needed this: the ESP32
+            // timer takes any value and every wake is a fresh boot.
+            if (period < ALWAYS_ON_MIN_PERIOD_SEC)
+            {
+                period = ALWAYS_ON_MIN_PERIOD_SEC;
+            }
+            taskENTER_CRITICAL(&sleepMux);
+            sleepTime = millis() + ((unsigned long)period * SECOND);
+            taskEXIT_CRITICAL(&sleepMux);
+            // Heap numbers because this is the one build that runs for weeks:
+            // every render ps_malloc()s a full-frame buffer, and fragmentation
+            // that a nightly reboot used to paper over now has to be watched.
+            Serial.printf("[SLEEP] always-on: refreshing now, next in %u seconds (%u min), up %lus, heap %u free / %u largest\n",
+                          period, period / 60, millis() / SECOND,
+                          ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+            // force: startActivity()'s 60-second debounce assumes the default
+            // activity is only re-queued by a button or an MQTT command. Here
+            // the timer is authoritative, and at sleepMinutes=1 the debounce
+            // would swallow the refresh outright. A deep-sleep wake dodges it
+            // only because the statics it tests reset across the reboot.
+            startActivity(activityFromString(plateCfg.defaultActivityStr), true);
             continue;
         }
 
@@ -133,9 +222,50 @@ void checkSleep(void *parameter)
     }
 }
 
+// sleepOnMQTTSubscribed: the broker acknowledged the subscriptions made on
+// connect, so retained Home Assistant commands are now arriving. On a timer
+// wake, bring the floor down to SLEEP_TIMER_WAKE_GRACE_SEC from this moment.
+// Only the first acknowledgement of a wake counts. It may come before
+// sleepTask() runs (setup() is the lowest-priority task), so the timestamp is
+// kept and sleepTask() applies it.
+void sleepOnMQTTSubscribed()
+{
+    taskENTER_CRITICAL(&sleepMux);
+    bool lowered = false;
+    if (!subscribedSeen)
+    {
+        subscribedSeen = true;
+        subscribedAt = millis();
+        lowered = applyTimerFloorLocked();
+    }
+    taskEXIT_CRITICAL(&sleepMux);
+    if (lowered)
+        Serial.printf("[SLEEP] timer wake: sleeping %u s after the MQTT subscriptions were acknowledged\n",
+                      (unsigned)SLEEP_TIMER_WAKE_GRACE_SEC);
+}
+
 void sleepTask()
 {
-    sleepTime = (SLEEP_TIMEOUT_SEC * SECOND) + millis();
+    // A timer wake has nobody in front of the screen. Its work holds wake
+    // locks (render, fetch, OTA) and the MQTT ACK wait, so the regular floor
+    // only matters for retained HA commands, which arrive once the broker has
+    // acknowledged our subscriptions. Keep the regular floor until then (a
+    // slow or failed broker still gets its full window); sleepOnMQTTSubscribed()
+    // lowers it. Cold boots and button/touch wakes keep the regular floor.
+    // Always-on devices never sleep: start their timer a full period out, or
+    // it fires right after boot and re-renders what setup() just queued.
+    bool timerWake = sleepBoot && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+    SleepFloorPlan plan = sleepFloorPlan(plateCfg.alwaysOn, (uint32_t)plateCfg.sleepMinutes * 60, timerWake,
+                                         strlen(plateCfg.mqttHost) > 0, SLEEP_TIMEOUT_SEC, SLEEP_TIMER_WAKE_GRACE_SEC);
+
+    taskENTER_CRITICAL(&sleepMux);
+    sleepTime = ((unsigned long)plan.initialSec * SECOND) + millis();
+    timerFloorArmed = plan.waitForMqtt;
+    bool lowered = applyTimerFloorLocked();
+    taskEXIT_CRITICAL(&sleepMux);
+    if (lowered)
+        Serial.printf("[SLEEP] timer wake: sleeping %u s after the MQTT subscriptions were acknowledged\n",
+                      (unsigned)SLEEP_TIMER_WAKE_GRACE_SEC);
 
     xTaskCreate(
         checkSleep,

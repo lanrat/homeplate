@@ -128,11 +128,39 @@ extern uint bootCount, activityCount, timeToSleep;
 #define C_GREY_6 6
 #define C_WHITE 7
 
+// Display mode used for image rendering on boards that can switch modes.
+#ifdef INKPLATE_HAS_DISPLAY_MODES
+#define DISPLAY_MODE INKPLATE_3BIT
+#endif
+
+// Foreground/background for draw calls made while the panel is still in
+// DISPLAY_MODE — i.e. anything drawn over a rendered image, before the mode is
+// switched back. HP_FG/HP_BG are the library's 1-bit constants on B&W boards
+// (BLACK 1 / WHITE 0), and writePixelInternal() stores the value straight into
+// the 3-bit framebuffer as a grey level, so HP_FG lands on grey 1 instead of
+// black and HP_BG on grey 0 — which is black, not white. Use these instead.
+// Color boards have a single palette and no mode switching, so they alias
+// HP_FG/HP_BG.
+#if defined(INKPLATE_HAS_DISPLAY_MODES) && DISPLAY_MODE == INKPLATE_3BIT
+#define HP_FG_3BIT C_BLACK
+#define HP_BG_3BIT C_WHITE
+#else
+#define HP_FG_3BIT HP_FG
+#define HP_BG_3BIT HP_BG
+#endif
+
 // for second to ms conversions
 #define SECOND 1000
 
 // WiFi
 void configureWiFi();
+void registerWiFiLogEvents();
+void registerWiFiEvents();
+void logScanResultsForSSID(const char *ssid, bool rescan);
+bool wifiFastConnect();
+void wifiRememberAP();
+void wifiForgetAP();
+void wifiPrepareFullConnect();
 void wifiConnectTask();
 void wifiStopTask();
 void waitForWiFi();
@@ -152,10 +180,22 @@ void displayInfoScreen();
 
 // Image
 bool drawImageFromURL(const char *url);
-bool drawImageFromBuffer(uint8_t *buff, size_t size, bool center = true, int8_t ditherOverride = -1);
+// Returns true if it painted anything at all — including the error banner it
+// draws when the decode fails. Pass renderOk to learn whether the *image*
+// actually rendered, which is a stricter condition than the return value.
+bool drawImageFromBuffer(uint8_t *buff, size_t size, bool center = true, int8_t ditherOverride = -1, bool *renderOk = nullptr);
 // Stash a per-request dither override for the next drawImageFromURL() call.
 // Consumed (cleared to -1) on use. Use sentinel -1 = "no override".
 void setPendingDitherOverride(int8_t v);
+// Drop the cached ETag / Last-Modified for the image on the panel, so the next
+// drawImageFromURL() issues an unconditional GET and repaints. Call from any
+// code path that puts something else on the glass.
+void invalidateImageCache();
+// True when this wake may end in a skipped render (we hold validators for an
+// image believed to still be on the panel). Progress text painted before that
+// is known would be stranded on the glass by the skip, so callers of
+// displayStatusMessage that run early in a wake should gate on this.
+bool imageCacheArmed();
 
 // Dither
 // Parse a user-supplied dither name (HTTP header or MQTT field).
@@ -232,8 +272,11 @@ void displayBatteryWarning();
 void printDebug(const char *s);
 
 // network
-uint8_t* httpGet(const char* url, std::map<String, String> *headers, int32_t* defaultLen, uint32_t timeout_sec = 5, std::map<String, String> *responseHeadersOut = nullptr);
-uint8_t* httpGetRetry(uint32_t trys, const char* url, std::map<String, String> *headers, int32_t* defaultLen, uint32_t timeout_sec, std::map<String, String> *responseHeadersOut = nullptr);
+// httpCodeOut (optional) receives the HTTP status of the final attempt. It is
+// the only way to tell a successful-but-bodyless response (304 Not Modified)
+// from a failure: both return nullptr.
+uint8_t* httpGet(const char* url, std::map<String, String> *headers, int32_t* defaultLen, uint32_t timeout_sec = 5, std::map<String, String> *responseHeadersOut = nullptr, int *httpCodeOut = nullptr);
+uint8_t* httpGetRetry(uint32_t trys, const char* url, std::map<String, String> *headers, int32_t* defaultLen, uint32_t timeout_sec, std::map<String, String> *responseHeadersOut = nullptr, int *httpCodeOut = nullptr);
 int httpPost(const char* url, std::map<String, String> *headers, const char* body);
 
 // message
@@ -276,11 +319,15 @@ const char *activityToString(Activity a);
 // memory so it survives deep sleep, matching e-ink panel persistence.
 Activity getLastDisplayedActivity();
 
-void startActivity(Activity activity);
+// force bypasses the 60-second debounce that suppresses re-queuing the default
+// activity while it is already running. Used by the always-on refresh timer,
+// which is authoritative about when a refresh is due.
+void startActivity(Activity activity, bool force = false);
 void startActivitiesTask();
 bool stopActivity();
 void sleepTask();
 void delaySleep(uint seconds);
+void sleepOnMQTTSubscribed();
 
 /*
  * Wake locks
@@ -315,16 +362,18 @@ private:
 // enable SD card (currently unused)
 #define USE_SDCARD false
 
-// set some display defaults
-#ifdef INKPLATE_HAS_DISPLAY_MODES
-#define DISPLAY_MODE INKPLATE_3BIT
-#endif
-
 // debounce time limit for static activities
 #define MIN_ACTIVITY_RESTART_SECS 5
 
 // network settings
 #define WIFI_TIMEOUT_MS (20 * SECOND) // 20 second WiFi connection timeout
+#define WIFI_FAST_CONNECT_TIMEOUT_MS (5 * SECOND) // give up on the cached AP after this and fall back to a full scan
+#ifndef WIFI_FAST_CONNECT_MIN_RSSI
+#define WIFI_FAST_CONNECT_MIN_RSSI (-75)            // a cached AP weaker than this is dropped after the wake
+#endif
+#ifndef WIFI_FULL_CONNECT_INTERVAL_MIN
+#define WIFI_FULL_CONNECT_INTERVAL_MIN (24 * 60)    // force a full connect at least this often (in minutes of sleep)
+#endif
 #define WIFI_RECOVER_TIME_MS (30 * SECOND)    // Wait 30 seconds after a failed connection attempt
 
 // input debounce
@@ -359,6 +408,19 @@ private:
 
 // Sleep
 #define SLEEP_TIMEOUT_SEC 15
+// Floor for timer wakes with MQTT: how long to stay up after the broker has
+// acknowledged the subscriptions made on connect, for retained Home Assistant
+// commands to arrive (brokers may send them just before or after the SUBACK).
+// Without MQTT it counts from when sleepTask() runs, after WiFi connects.
+// Nobody is in front of the screen on a timer wake, and in-flight work is
+// covered by wake locks and the MQTT ACK wait. See sleepTask().
+#ifndef SLEEP_TIMER_WAKE_GRACE_SEC
+#define SLEEP_TIMER_WAKE_GRACE_SEC 3
+#endif
 #define MAX_REFRESH_SEC 60*60*24 // 1 day
+// Shortest refresh cadence honored in always-on mode. Comfortably above
+// MIN_ACTIVITY_RESTART_SECS, whose debounce would otherwise silently drop the
+// refresh, and a backstop against a zero period spinning the sleep task.
+#define ALWAYS_ON_MIN_PERIOD_SEC 10
 
 

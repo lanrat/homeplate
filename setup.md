@@ -82,10 +82,32 @@ All settings below can be configured through the WiFi portal. They are saved to 
 
 ### Sleep
 
-| Setting             | Description                           | Default       |
-|---------------------|---------------------------------------|---------------|
-| Sleep Minutes       | Minutes between display refreshes     | `20`          |
-| Quick Sleep Seconds | Sleep duration for Info/QR activities | `300` (5 min) |
+| Setting             | Description                                          | Default       |
+|---------------------|------------------------------------------------------|---------------|
+| Sleep Minutes       | Minutes between display refreshes                    | `20`          |
+| Quick Sleep Seconds | Sleep duration for Info/QR activities                | `300` (5 min) |
+| Always On           | Never sleep; stay connected (external power only)    | `false`       |
+
+#### Always On
+
+Normally the device deep-sleeps between refreshes. It is off the network while
+asleep, so nothing — including Home Assistant — can reach it; MQTT commands are
+retained on the broker and applied at the next wake.
+
+**Always On** keeps the device awake and connected instead. MQTT commands take
+effect immediately rather than at the next wake, which is the point of the
+mode: the panel updates when a state actually changes, not on a timer. The
+default activity still re-runs every **Sleep Minutes** as a backstop, so the
+panel stays current even if MQTT drops.
+
+**This requires external power.** A HomePlate that never sleeps will flatten a
+battery in well under a day. Nothing stops you enabling it on battery, and the
+low-battery cutoff still forces a deep sleep to avoid deep-discharging the
+cell, but the device is not designed to run this way unpowered.
+
+Pair this with an image server that sends `ETag` or `Last-Modified` (see
+[Unchanged images](#unchanged-images)) — otherwise the panel does a full e-ink
+refresh every Sleep Minutes whether or not anything changed.
 
 ### Content
 
@@ -127,6 +149,27 @@ All settings below can be configured through the WiFi portal. They are saved to 
 |------------------|-------------------------------------------------------|---------|
 | Show Update Time | Display timestamp on image updates (`true`/`false`)   | `true`  |
 | Enable OTA       | Enable over-the-air firmware updates (`true`/`false`) | `false` |
+
+### Unchanged images
+
+When the image server sends an `ETag` or `Last-Modified` header, HomePlate
+remembers it and sends a conditional request on the next refresh. If the server
+answers `304 Not Modified`, the download body and the e-ink refresh are both
+skipped and the panel is left as-is — saving the most expensive part of a wake
+cycle when the image has not actually changed. Servers that send neither header
+never get a conditional request and behave exactly as before.
+
+Two things worth knowing:
+
+- **Show Update Time goes stale on skipped refreshes.** The timestamp is drawn
+  during a render, so if nothing changed for an hour the on-screen time still
+  reads from the last real update.
+- **The on-screen boot message is suppressed** on wakes that might skip the
+  render, since a skip would leave it stranded over the unchanged image. It
+  still appears on cold boots and is always logged to serial.
+- Anything that repaints the panel (a message, the info or QR screen, an error
+  banner, a low-battery warning) drops the cached validator, so the next refresh
+  redraws the image unconditionally.
 
 ## Timezone Strings
 
