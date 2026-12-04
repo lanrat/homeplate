@@ -1,9 +1,13 @@
 # opendisplay_test.py dependencies.
 #
-# py-opendisplay transitively pulls in pillow + epaper-dithering + numpy +
-# bleak (BLE deps come along even though we don't use them — it's the same
-# package HA's OpenDisplay integration uses). Pinned with ~= so patch /
-# minor updates from py-opendisplay flow through, but breaking 8.x bumps
-# require manual review (wire-format constants live in this package).
+# py-opendisplay is the client library Home Assistant's OpenDisplay
+# integration uses; the script drives the device through it. It pulls in
+# pillow + epaper-dithering + numpy + bleak (used by --transport ble). The
+# [wifi] extra adds zeroconf, needed only for --discover.
+#
+# Pinned with ~= so patch / minor updates flow through, but a 9.x bump needs
+# a manual review: the client tracks the OpenDisplay protocol closely, and
+# the firmware's protocol constants are transcribed by hand (see
+# ../opendisplay.md, "Updating the protocol"). Needs Python 3.13+.
 
-py-opendisplay ~= 7.2
+py-opendisplay[wifi] ~= 8.8

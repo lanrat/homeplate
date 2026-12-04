@@ -15,9 +15,13 @@ public:
     explicit ODWiFiTransport(uint16_t port);
     ~ODWiFiTransport();
 
-    // Start listening + advertise mDNS service. Returns false if listener
-    // couldn't bind.
+    // Start listening + advertise the mDNS service with the TXT records
+    // every OpenDisplay LAN device must publish (mac, tls) and the
+    // protocol version (pv). Returns false if listener couldn't bind.
     bool begin();
+    // Add the recommended TXT records that describe this build: fw
+    // ("major.minor") and cm (communication_modes, 2 hex digits).
+    void setInfoTxt(const od::DeviceInfo &info);
     // Update / add the mDNS service's "msd" TXT record (battery, temp,
     // status — see opendisplay.cpp buildOdMsdHex). hex must be NUL-
     // terminated lowercase hex of the 14-byte MSD payload.
@@ -35,8 +39,13 @@ public:
     bool connected() const override;
 
 private:
+    // One client at a time: close any further connection at once and keep
+    // the current client.
+    void refuseExtraClients();
+
     uint16_t port_;
     WiFiServer server_;
     WiFiClient client_;
     bool       serviceAdded_ = false;
+    uint32_t   lastRefuseCheckMs_ = 0;
 };

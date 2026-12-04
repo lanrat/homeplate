@@ -5,31 +5,26 @@
 #include "opendisplay_ble.h"
 #include "opendisplay_panel.h"
 #include "opendisplay_session.h"
+#include "opendisplay_proto.h"
 
 #include <Arduino.h>
 
-// HomePlate's OpenDisplay (Flex profile) activity — WiFi LAN device side.
+// HomePlate's OpenDisplay activity — the display side, over WiFi LAN and,
+// when plateCfg.odEnableBle is set, BLE GATT.
 //
 // Flow per wake cycle:
 //   1. Start TCP listener on plateCfg.odListenPort + advertise mDNS
-//      _opendisplay._tcp.local.
-//   2. Block up to plateCfg.odListenSec waiting for a controller (HA,
-//      py-opendisplay host, etc.) to connect.
-//   3. If a connection arrives, run the direct-write session: accept
-//      0x70/0x71/0x72 commands, accumulate the image, render it on the
-//      Inkplate.
+//      _opendisplay._tcp.local. With BLE enabled, also advertise and serve
+//      the OpenDisplay GATT service (and stop mDNS; see below).
+//   2. Wait up to plateCfg.odListenSec for a controller (HA,
+//      py-opendisplay host, etc.) to connect on either transport.
+//   3. For each connection, run the session: answer the identity and
+//      config reads, accept one full-frame upload (0x70/0x71/0x72, plain or
+//      zlib-compressed) and render it on the Inkplate. Keep accepting
+//      connections until one renders an image or the window expires.
 //   4. Tear down and let the normal sleep path take over.
 //
-// Known limitations in this MVP (see opendisplay.md):
-//   - WiFi only, no BLE.
-//   - No encryption / authentication.
-//   - Read-only config; READ_CONFIG / READ_FW_VERSION get bare ACKs.
-//     Controllers that strictly require config data may not work.
-//   - Monochrome bitplane rendering only; color/grayscale schemes are
-//     not yet mapped to Inkplate palette.
-//   - Uncompressed direct-write only; compressed transfers are rejected
-//     (limits image size to what fits in a single uncompressed upload).
-//   - Full refresh only; no partial updates.
+// What is and is not implemented is listed in opendisplay.md.
 
 static void odLog(const char *m)
 {
@@ -123,7 +118,6 @@ bool openDisplayActivity()
     od::setSessionAllocator(
         [](size_t n) -> void * { return ps_malloc(n); },
         [](void *p)            { free(p); });
-    od::setSessionFirmwareVersion(VERSION);
 
     // mDNS host name is owned by network.cpp's shared responder (set to
     // plateCfg.hostname at WiFi-connect time). The transport only adds /
@@ -138,6 +132,19 @@ bool openDisplayActivity()
     // record; BLE emits the raw bytes inside its advertisement.
     uint8_t msd[14];
     buildOdMsdBytes(msd, (uint8_t)bootCount);
+
+    // What we tell controllers about ourselves. Conformance with the
+    // standard is not claimed: with BLE off this is a WiFi-only display,
+    // and the BLE transport does not yet offer write-without-response,
+    // which the standard requires (see od::DeviceInfo::conformsToStandard).
+    od::DeviceInfo info;
+    od::setFirmwareVersion(info, VERSION);
+    info.communicationModes = od::COMM_MODE_WIFI;
+    if (plateCfg.odEnableBle) info.communicationModes |= od::COMM_MODE_BLE;
+    info.conformsToStandard = false;
+    info.deepSleepSec = (uint32_t)plateCfg.sleepMinutes * 60;
+    wifiTransport.setInfoTxt(info);
+
     char msdHex[29];
     static const char *hex = "0123456789abcdef";
     for (int i = 0; i < 14; i++) {
@@ -170,6 +177,7 @@ bool openDisplayActivity()
         bleStarted = bleTransport.begin();
         if (!bleStarted) {
             Serial.println("[OD] BLE transport begin() failed; WiFi-only this cycle");
+            info.communicationModes &= (uint8_t)~od::COMM_MODE_BLE;
         } else {
             printDramHeap("od.ble_up");
         }
@@ -203,12 +211,17 @@ bool openDisplayActivity()
         Serial.printf("[OD] session #%u starting\n", sessionNum);
         printDramHeap("od.session_start");
 
-        // Per-frame inactivity timeout — kept short for "probe" sessions so
-        // a misbehaving central doesn't burn the whole listen window.
-        // Generous enough for the real image-upload flow (chunked direct-
-        // write at ~230 B/chunk over BLE, plenty of headroom).
-        ok = od::runSession(*active, renderer, odLog, 15000,
-                            (uint32_t)plateCfg.sleepMinutes * 60);
+        // Per-frame inactivity timeout. On the LAN it is the protocol's
+        // idle timeout: clients may sit idle and only send a keep-alive
+        // every 25 s. On BLE it is kept short for "probe" sessions so a
+        // misbehaving central doesn't burn the whole listen window; that is
+        // still generous for the real image-upload flow (chunked direct-
+        // write at ~230 B/chunk over BLE, plenty of headroom). Neither
+        // timeout runs while the panel refreshes.
+        const uint32_t idleMs = (active == &wifiTransport)
+                                    ? od::LAN_READ_TIMEOUT_S * 1000UL
+                                    : 15000UL;
+        ok = od::runSession(*active, renderer, odLog, idleMs, info);
         printDramHeap("od.session_end");
         Serial.printf("[OD] session #%u %s\n", sessionNum,
                       ok ? "rendered an image" : "ended without rendering");

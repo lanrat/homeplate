@@ -1,9 +1,9 @@
 // Inkplate adapter for the OpenDisplay renderer interface.
 //
-// Capability reporting and bitplane→framebuffer conversion. Known
-// limitations (documented in opendisplay.md and at the call sites):
-//   - 3-bit grayscale Inkplates report as monochrome (Flex color schemes
-//     have no grayscale option). Detail loss is real.
+// Capability reporting and frame→framebuffer conversion. What each board
+// reports, and its limits, are documented in opendisplay.md:
+//   - 3-bit grayscale Inkplates report 16-level grayscale; each 4-bit
+//     value is reduced to the panel's 3 bits.
 //   - Inkplate 6 COLOR (7-color ACeP) reports as 6-color; the panel's
 //     7th color (orange) is unused.
 

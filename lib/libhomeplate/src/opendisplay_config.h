@@ -1,11 +1,10 @@
-// Minimal OpenDisplay READ_CONFIG (0x0040) response builder.
+// OpenDisplay config container builder for CMD_CONFIG_READ (0x0040).
 //
-// Emits the smallest TLV blob py-opendisplay's parser accepts:
-// SYSTEM (0x01), MANUFACTURER (0x02), POWER (0x04), DISPLAY (0x20).
-// Everything else (LED, SENSOR, TOUCH, WIFI, SECURITY, ...) is optional
-// and omitted — controllers reading our config get the four mandatory
-// packets plus the wrapper that py-opendisplay's parse_config_response()
-// expects ([length:2 LE][version:1][packets...][crc:2]).
+// HomePlate has no stored OpenDisplay config: the container is generated
+// from firmware on every read and cannot be written. It carries the four
+// packets the standard requires — system_config (0x01), manufacturer_data
+// (0x02), power_option (0x04) and one display (0x20) — and nothing else.
+// Layouts are from opendisplay_structs.h (structs revision 2.15).
 
 #pragma once
 
@@ -16,24 +15,33 @@
 
 namespace od {
 
-// Build a complete READ_CONFIG response payload (suitable for passing
-// straight to ITransport::sendFrame). Layout:
-//   [echo:2 BE]   = (CMD_READ_CONFIG | RESPONSE_ACK_FLAG)
-//   [length:2 LE] = byte count of (version + packets + crc)
-//   [version:1]   = 1
-//   [packets...]  = 4 TLV packets, fixed sizes per py-opendisplay
-//   [crc:2 LE]    = CRC16-CCITT over (version + packets)
-//
-// Total: 2 + 3 + (24 + 24 + 32 + 48) + 2 = 135 bytes.
-//
-// `deepSleepSec` populates POWER.deep_sleep_time_seconds, telling
-// controllers how long until our next wake.
-// Returns bytes written, or 0 if cap is too small.
-size_t buildReadConfigResponse(uint8_t *out, size_t cap,
-                               const IRenderer &r,
-                               uint32_t deepSleepSec);
+// Payload sizes of the four packets, excluding their 2-byte packet header.
+constexpr size_t CONFIG_SYSTEM_BYTES       = 22;
+constexpr size_t CONFIG_MANUFACTURER_BYTES = 22;
+constexpr size_t CONFIG_POWER_BYTES        = 30;
+constexpr size_t CONFIG_DISPLAY_BYTES      = 46;
 
-// Total bytes the response will occupy. Useful for sizing buffers.
-constexpr size_t READ_CONFIG_RESPONSE_BYTES = 2 + 3 + (24 + 24 + 32 + 48) + 2;
+// Size of the whole container:
+//   [length:2 LE][version:1][4 x ([number:1][id:1][payload])][crc:2 LE]
+constexpr size_t CONFIG_BLOB_BYTES =
+    3 +
+    (2 + CONFIG_SYSTEM_BYTES) + (2 + CONFIG_MANUFACTURER_BYTES) +
+    (2 + CONFIG_POWER_BYTES) + (2 + CONFIG_DISPLAY_BYTES) +
+    2;
+
+// DisplayConfig.color_scheme value for a renderer's image format.
+uint8_t colorSchemeFor(ImageFormat fmt);
+
+// Build the config container into `out`. This is the stored-config form,
+// without the response echo or chunk headers — the session adds those.
+//
+//   length  = total container size, including the length field and the CRC
+//   version = CONFIG_VERSION
+//   crc     = CRC16-CCITT over length + version + packets, computed as if
+//             the length field were 0x0000 (a mandatory upstream quirk)
+//
+// Returns bytes written (CONFIG_BLOB_BYTES), or 0 if cap is too small.
+size_t buildConfigBlob(uint8_t *out, size_t cap,
+                       const IRenderer &r, const DeviceInfo &info);
 
 } // namespace od

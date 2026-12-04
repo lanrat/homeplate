@@ -10,8 +10,7 @@
 #include <WiFi.h> // for WiFi.macAddress() to build the advertised name
 
 // OpenDisplay GATT service + characteristic UUID — both use the 16-bit
-// alias 0x2446 (full 128-bit: 00002446-0000-1000-8000-00805F9B34FB). See
-// opendisplay-ble-handoff.md "BLE protocol facts".
+// alias 0x2446 (full 128-bit: 00002446-0000-1000-8000-00805F9B34FB).
 static const char *OD_SERVICE_UUID = "00002446-0000-1000-8000-00805F9B34FB";
 static const char *OD_CHAR_UUID    = "00002446-0000-1000-8000-00805F9B34FB";
 
@@ -101,7 +100,7 @@ bool ODBleTransport::begin()
 
     BLEDevice::init(devName);
     // Request a generous MTU; the central drives final negotiation but the
-    // local cap matters for our READ_CONFIG response (~135 bytes) which
+    // local cap matters for our config-read chunks (up to 100 bytes), which
     // would not fit in a single default-MTU (23 → 20-byte payload)
     // notification. Most modern centrals negotiate to 247+.
     BLEDevice::setMTU(517);
@@ -246,80 +245,23 @@ int ODBleTransport::recvFrame(uint8_t *out, size_t outCap, uint32_t timeoutMs)
 bool ODBleTransport::sendFrame(const uint8_t *payload, uint16_t len)
 {
     if (!connected_ || !chr_ || len == 0) return false;
-    // BLE notifications cap at MTU-3 bytes. The only OD response that may
-    // bump up against this is the ~135-byte READ_CONFIG TLV blob, which
-    // fits in the default negotiated MTU of any modern central (247+).
-    // If it doesn't, log so we know to add fragmentation.
+    // BLE notifications cap at MTU-3 bytes. The longest frame the session
+    // sends is a 100-byte config-read chunk, which fits once the central
+    // has negotiated the 247-byte MTU the protocol expects. At the default
+    // MTU of 23 it does not; log so a truncated config read is explained.
     uint16_t maxNotify = (mtu_ > 3) ? (uint16_t)(mtu_ - 3) : 20;
     if (len > maxNotify) {
         Serial.printf("[OD-BLE][WARN] frame %u > MTU payload %u; "
                       "central may see truncated response\n",
                       (unsigned)len, (unsigned)maxNotify);
     }
+    // Leave a short gap after the previous notification so the central can
+    // absorb back-to-back frames (the chunks of a config read).
+    const uint32_t sinceLast = millis() - lastNotifyMs_;
+    if (sinceLast < 10) delay(10 - sinceLast);
     chr_->setValue((uint8_t *)payload, len);
     chr_->notify();
-    return true;
-}
-
-bool ODBleTransport::sendChunked(const uint8_t *payload, uint32_t len)
-{
-    // Layout we receive (built by buildReadConfigResponse): [echo:2 BE][tlv:N].
-    // Layout we emit per BLE notification, per py-opendisplay device.py:
-    //   First chunk:      [echo:2 BE][chunk_idx=0:2 LE][total_len:2 LE][tlv slice]
-    //   Subsequent chunks:[echo:2 BE][chunk_idx:2 LE][tlv slice]
-    // total_len is the total TLV size (not including any of these headers).
-    if (!connected_ || !chr_ || len < 2) return false;
-
-    const uint8_t *echo = payload;
-    const uint8_t *tlv  = payload + 2;
-    uint32_t tlvLen     = len - 2;
-
-    // Per-notification cap: MTU - 3 (ATT header) - 2 (our echo) - 2 (chunk_idx)
-    // -2 (total_len, first chunk only). We size for the first-chunk worst
-    // case and live with one extra byte of headroom on subsequent chunks.
-    uint16_t notifyCap = (mtu_ > 9) ? (uint16_t)(mtu_ - 3) : 20;
-    uint16_t firstSliceMax  = (notifyCap >= 6) ? (uint16_t)(notifyCap - 6) : 0;
-    uint16_t laterSliceMax  = (notifyCap >= 4) ? (uint16_t)(notifyCap - 4) : 0;
-    if (firstSliceMax == 0 || laterSliceMax == 0) {
-        Serial.println("[OD-BLE][WARN] MTU too small for chunked response");
-        return false;
-    }
-
-    uint32_t offset = 0;
-    uint16_t chunkIdx = 0;
-    // Outbound buffer sized for one full chunk + headers.
-    uint8_t buf[517];
-
-    while (offset < tlvLen) {
-        bool first = (offset == 0);
-        uint16_t maxSlice = first ? firstSliceMax : laterSliceMax;
-        uint32_t remaining = tlvLen - offset;
-        uint16_t slice = (remaining > maxSlice) ? maxSlice : (uint16_t)remaining;
-
-        uint8_t *p = buf;
-        // [echo:2 BE]
-        *p++ = echo[0]; *p++ = echo[1];
-        // [chunk_idx:2 LE]
-        *p++ = (uint8_t)(chunkIdx & 0xFF);
-        *p++ = (uint8_t)((chunkIdx >> 8) & 0xFF);
-        // [total_len:2 LE] — first chunk only
-        if (first) {
-            *p++ = (uint8_t)(tlvLen & 0xFF);
-            *p++ = (uint8_t)((tlvLen >> 8) & 0xFF);
-        }
-        // [tlv slice]
-        memcpy(p, tlv + offset, slice);
-        p += slice;
-
-        chr_->setValue(buf, (size_t)(p - buf));
-        chr_->notify();
-        // Slow down so the central can absorb back-to-back notifications.
-        // Default MTU 23 case will need many chunks; pause briefly.
-        if (offset + slice < tlvLen) delay(10);
-
-        offset += slice;
-        chunkIdx++;
-    }
+    lastNotifyMs_ = millis();
     return true;
 }
 

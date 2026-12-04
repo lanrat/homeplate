@@ -39,12 +39,10 @@ public:
 
     // od::ITransport ----------------------------------------------------
     int  recvFrame(uint8_t *out, size_t outCap, uint32_t timeoutMs) override;
+    // One frame = one notification. The session already splits the config
+    // read into frames of at most 100 bytes, as the protocol defines for
+    // every transport, so nothing is fragmented here.
     bool sendFrame(const uint8_t *payload, uint16_t len) override;
-    // Overridden to apply BLE's chunked-response framing: payload is
-    // [echo:2 BE][tlv...], emitted as one or more notifications carrying
-    // [echo:2][chunk_idx:2 LE][total_len:2 LE on first chunk][tlv slice].
-    // See py-opendisplay's device.py interrogate() for the wire format.
-    bool sendChunked(const uint8_t *payload, uint32_t len) override;
     bool connected() const override;
 
     // ISR-callable: called by the GATT characteristic write callback to
@@ -64,4 +62,5 @@ private:
     volatile bool connected_ = false;
     volatile bool started_   = false;
     volatile uint16_t mtu_   = 23; // default ATT MTU until negotiation
+    uint32_t lastNotifyMs_   = 0;  // paces back-to-back notifications
 };

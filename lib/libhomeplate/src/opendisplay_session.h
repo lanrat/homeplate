@@ -1,8 +1,13 @@
-// OpenDisplay (Flex profile) session state machine.
+// OpenDisplay session state machine.
 //
-// Pure C++. Drives one TCP session for one wake cycle. Talks to two
+// Pure C++. Serves one client connection for one wake cycle. Talks to two
 // abstract interfaces — transport (network I/O) and renderer (panel I/O) —
 // so this code stays free of Arduino / Inkplate dependencies.
+//
+// Implements the display side of the OpenDisplay standard (SECTION 11.1 of
+// opendisplay_protocol.h, protocol 2.9) as third-party firmware: the plain
+// full-frame upload, optionally zlib-compressed, plus the read-only
+// identity and config commands. See opendisplay.md for what is left out.
 
 #pragma once
 
@@ -11,13 +16,13 @@
 
 namespace od {
 
-// Bitplane formats the session may hand to the renderer.
+// Frame formats the session may hand to the renderer.
 // All formats are row-major. For multi-pixel-per-byte formats the
 // highest bits hold the leftmost pixel (MSB-first).
 enum class ImageFormat : uint8_t {
     Monochrome1bppMSB,   // 1 bpp; bit=1 white, bit=0 black
     Grayscale16_4bppMSB, // 4 bpp; nibble 0=black .. 15=white (linear gray)
-    Color6_4bppMSB,      // 4 bpp; OpenDisplay BWGBRY firmware values
+    Color6_4bppMSB,      // 4 bpp; OpenDisplay BWGBRY codes
                          //   0=black, 1=white, 2=yellow, 3=red,
                          //   5=blue, 6=green (4 reserved/unused)
 };
@@ -26,16 +31,17 @@ enum class ImageFormat : uint8_t {
 class IRenderer {
 public:
     virtual ~IRenderer() = default;
-    // Panel pixel dimensions for the announcement / size validation.
+    // Panel pixel dimensions, in the panel's native orientation.
     virtual uint16_t width() const = 0;
     virtual uint16_t height() const = 0;
     virtual ImageFormat format() const = 0;
-    // Total expected raw image bytes per upload (width*height*bpp/8).
+    // Exact size of one frame in bytes (width*height*bpp/8). An upload of
+    // any other size is refused.
     virtual uint32_t expectedBytes() const = 0;
-    // Reported to controllers in the DisplayConfig packet of READ_CONFIG
-    // responses so they know whether to issue 0x76 partial updates.
+    // Reported to controllers in the display config packet so they know
+    // whether to issue 0x0076 partial updates.
     virtual bool supportsPartialUpdate() const = 0;
-    // Render a complete image buffer + refresh the panel.
+    // Render a complete frame + refresh the panel. len == expectedBytes().
     // buf is owned by the session and remains valid until this call returns.
     virtual bool renderImage(const uint8_t *buf, uint32_t len) = 0;
 };
@@ -46,26 +52,46 @@ class ITransport {
 public:
     virtual ~ITransport() = default;
     // Read one frame; returns payload length, 0 on timeout, <0 on error.
-    // Caller's buffer must be at least WIFI_LAN_MAX_PAYLOAD bytes.
+    // Caller's buffer must be at least LAN_MAX_PAYLOAD bytes.
     virtual int recvFrame(uint8_t *out, size_t outCap, uint32_t timeoutMs) = 0;
-    // Send one frame payload (transport adds the length prefix).
+    // Send one frame payload (transport adds any length prefix). The
+    // session never sends a frame longer than MAX_RESPONSE_DATA_SIZE.
     virtual bool sendFrame(const uint8_t *payload, uint16_t len) = 0;
-    // Send a "chunked" response — payload is [echo:2 BE][tlv...]. On
-    // transports that have a single-frame contract (WiFi LAN, default
-    // impl), this is equivalent to sendFrame(payload, len). On BLE,
-    // which expects a controller-side chunked-response framing on top
-    // of the TLV (see py-opendisplay device.py interrogate()), the BLE
-    // transport overrides this to inject [chunk_idx:2 LE][total_len:2 LE]
-    // and fragment across notifications as needed.
-    //
-    // Used for responses that may exceed a single ATT notification's
-    // capacity (currently just READ_CONFIG's ~135-byte TLV blob).
-    virtual bool sendChunked(const uint8_t *payload, uint32_t len) {
-        if (len > 0xFFFF) return false;
-        return sendFrame(payload, (uint16_t)len);
-    }
     virtual bool connected() const = 0;
 };
+
+// What this device reports about itself. Filled in by the activity glue.
+struct DeviceInfo {
+    // HomePlate's own version, reported by CMD_FIRMWARE_VERSION (0x0043) as
+    // 3.<fwMinor>.<fwPatch>. The major is fixed at 3: the standard requires
+    // third-party firmware to report major >= 3 and to carry its own
+    // version in minor.patch and in the text.
+    uint8_t fwMinor = 0;
+    uint8_t fwPatch = 0;
+    // Free-form ASCII version text (git describe output), sent in the
+    // version response's SHA field. Truncated to 40 characters; nullptr or
+    // empty sends "homeplate".
+    const char *fwVersionText = nullptr;
+    // SystemConfig.communication_modes: COMM_MODE_* bits for the transports
+    // this build serves.
+    uint8_t communicationModes = 0;
+    // True only when the build meets every display MUST of the standard,
+    // which includes the BLE advertisement and GATT service. Selects the
+    // READ_IDENT proto_minor: STANDARD_PROTO_MINOR when true, one below it
+    // when false. A WiFi-only build must leave this false.
+    bool conformsToStandard = false;
+    // Seconds until the next wake, reported in the power config packet so
+    // controllers know when to come back; 0 if unknown.
+    uint32_t deepSleepSec = 0;
+};
+
+// Fill info.fwVersionText / fwMinor / fwPatch from a version string such as
+// git describe output ("1.2.6", "v1.2.6-3-gabc1234", "abc1234"). The first
+// two numeric components become minor and patch — HomePlate 1.2.x reports
+// 3.1.2 — and the whole string is the version text, which is where a client
+// reads the exact build. A string that does not start with a number leaves
+// minor.patch at 0.0. `text` must outlive `info`.
+void setFirmwareVersion(DeviceInfo &info, const char *text);
 
 // Logger callback for diagnostics — kept simple so the lib doesn't
 // depend on Serial / ESP_LOG.
@@ -81,16 +107,10 @@ using AllocFn = void *(*)(size_t bytes);
 using FreeFn  = void  (*)(void *ptr);
 void setSessionAllocator(AllocFn alloc, FreeFn free);
 
-// Optional firmware version string returned by READ_FW_VERSION (0x0043) as
-// the SHA field. Typically the build's VERSION (git describe output). Set
-// once at boot; safe to leave nullptr (sends a placeholder string).
-void setSessionFirmwareVersion(const char *v);
-
-// Returns true if an image was successfully received and rendered.
-// loopTimeoutMs is the inactivity timeout between frames within one session.
-// deepSleepSec is reported to controllers in the READ_CONFIG response so
-// they know how long until our next wake; pass 0 if unknown.
+// Serve one client until it disconnects, goes quiet for loopTimeoutMs, or
+// an image has been rendered. Returns true if an image was received and
+// rendered.
 bool runSession(ITransport &t, IRenderer &r, LogFn log,
-                uint32_t loopTimeoutMs, uint32_t deepSleepSec = 0);
+                uint32_t loopTimeoutMs, const DeviceInfo &info);
 
 } // namespace od
