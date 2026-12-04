@@ -1,8 +1,10 @@
 # OpenDisplay Setup
 
-[OpenDisplay](https://opendisplay.org) is an open standard for delivering images to e-ink displays from a central server (Home Assistant, a Python script, etc.) over Wi-Fi or BLE. HomePlate implements the **Flex profile over Wi-Fi LAN** so HomePlate panels can be driven by any OpenDisplay-compatible server.
+[OpenDisplay](https://opendisplay.org) is an open standard for delivering images to e-ink displays from a central server (Home Assistant, a Python script, etc.) over Wi-Fi or BLE. HomePlate implements the display side of the standard over **Wi-Fi LAN**, so HomePlate panels can be driven by an OpenDisplay client.
 
-In OpenDisplay terminology HomePlate is the **device**: it advertises itself on the LAN via mDNS and accepts an incoming TCP connection from the **server** (the controller that owns the source image, dithers it, and pushes it to the device).
+In OpenDisplay terminology HomePlate is the **display**: it advertises itself on the LAN via mDNS and accepts an incoming TCP connection from the **client** (the controller that owns the source image, dithers it, and pushes it to the display). HomePlate identifies itself as **third-party firmware** — it speaks the protocol but is not OpenDisplay's own firmware.
+
+The implementation follows protocol revision 2.9 of the [canonical protocol headers](https://github.com/OpenDisplay/opendisplay-protocol). The constants are transcribed by hand into [`lib/libhomeplate/src/opendisplay_proto.h`](lib/libhomeplate/src/opendisplay_proto.h); see [Updating the protocol](#updating-the-protocol) when upstream changes.
 
 ## HomePlate Config
 
@@ -11,53 +13,88 @@ Configure these in the WiFi setup portal (see [setup.md](setup.md)) or via the H
 | Setting | Value |
 | ------- | ----- |
 | Default Activity | `OpenDisplay` |
-| OpenDisplay Port | TCP port to listen on. Default `2446` (matches OpenDisplay's manufacturer ID). |
-| OpenDisplay Listen Seconds | How long after each wake the device waits for a controller to connect. Default `60`. |
+| OpenDisplay Port | TCP port to listen on. Default `2446`, the OpenDisplay default. |
+| OpenDisplay Listen Seconds | How long after each wake the device waits for a client to connect. Default `60`. |
 
-There is no token / secret to configure — the LAN connection is unauthenticated in this release (see Limitations below).
+There is no token / secret to configure — the LAN connection is unauthenticated (see Limitations below).
 
 ## How it works
 
 On every wake cycle the device:
 
-1. Starts a TCP listener on the configured port and advertises `_opendisplay._tcp.local` via mDNS so the server can discover it. The mDNS record includes a `msd` TXT entry with the device's battery voltage, temperature, and reboot/loop-counter status — controllers can read these without opening a TCP connection. On boards without a temperature sensor (Inkplate 6 COLOR), the temperature byte is left at the encoded floor (-40°C) as a "no real reading" sentinel — the OpenDisplay wire format has no dedicated missing-temperature code.
+1. Starts a TCP listener on the configured port and advertises `_opendisplay._tcp.local` via mDNS so the client can discover it, with these TXT records:
+
+   | Key | Value |
+   | --- | ----- |
+   | `mac` | The device's Bluetooth MAC address, lowercase with colons. OpenDisplay uses the BLE address as a device's identity on every transport, so this is the Bluetooth MAC rather than the Wi-Fi one. |
+   | `tls` | `0` — the listener is plaintext. |
+   | `fw` | Firmware version as reported over the protocol, `3.<minor>`. |
+   | `cm` | Supported transports as two hex digits. `04` = Wi-Fi. |
+   | `pv` | Protocol revision, `2.9`. |
+   | `msd` | Battery voltage, temperature, and reboot/loop-counter status, as 28 hex digits. Clients can read these without opening a TCP connection. On boards without a temperature sensor (Inkplate 6 COLOR), the temperature byte is left at the encoded floor (-40°C) as a "no real reading" sentinel — the wire format has no dedicated missing-temperature code. |
+
 2. Displays `Waiting for controller (60s)` on the panel.
-3. Blocks until either a controller connects or the listen window expires.
-4. If a controller connects, runs the OpenDisplay direct-write upload (`0x70` → N×`0x71` → `0x72`), renders the received image, and signals refresh complete (`0x73`).
+3. Blocks until either a client connects or the listen window expires.
+4. If a client connects, answers its identity and config reads, accepts one image upload (`0x70` → N×`0x71` → `0x72`, plain or zlib-compressed), renders it, and reports the refresh result (`0x73`).
 5. Tears down and lets HomePlate's normal sleep path take over.
 
 The wake/sleep schedule (how often the device wakes up to listen for a new image) is governed by the standard `Sleep Minutes` setting, the same as every other HomePlate activity.
 
-## Server Setup
+## What HomePlate reports
 
-Any OpenDisplay-compatible server should work. Two options to start with:
+A client learns what it is talking to from three reads. All three are generated by the firmware; none of it is stored or can be changed over OpenDisplay.
 
-- **Home Assistant** — install the OpenDisplay integration from HACS. Once the integration is installed, HomePlate should appear automatically when it's awake and advertising. See the OpenDisplay integration docs for dashboard / image-source setup.
-- **[py-opendisplay](https://github.com/OpenDisplay/py-opendisplay)** — a Python library for driving OpenDisplay devices, useful for testing. A minimal upload script connects to `homeplate.local:2446`, sends the direct-write sequence with a pre-dithered monochrome bitplane, and disconnects.
+| Read | HomePlate answers |
+| ---- | ----------------- |
+| Identity (`0x0046`) | Third-party firmware (`fw_target` `0x80`), one display with its size and color scheme, no extensions, no board name. `proto_minor` is `8`, one below the value that claims conformance with the standard — see Limitations. |
+| Firmware version (`0x0043`) | `3.<a>.<b>`, where `<a>.<b>` are the first two parts of the HomePlate version: HomePlate 1.2.x reports `3.1.2`. The major is fixed at 3, as the standard requires of third-party firmware. The full HomePlate version string is in the text field. |
+| Config (`0x0040`) | The four required packets: system (classic ESP32, Wi-Fi), manufacturer (DIY, flagged third-party and read-only), power (battery, time until the next wake) and one display (native size, color scheme, compression supported, plain linear frame layout). |
 
-Because dithering happens on the server, the server must know the panel's dimensions and color scheme. HomePlate currently reports as **monochrome at the panel's native resolution** — see Limitations.
+## Client Setup
+
+- **[py-opendisplay](https://github.com/OpenDisplay/py-opendisplay)** — the Python client library, tested with version 8.8. `OpenDisplayDevice(host="homeplate.local")` connects over the LAN. The test script below is a ready-made example.
+- **Home Assistant** — not verified with HomePlate. As of December 2026 the OpenDisplay integration built into Home Assistant connects over Bluetooth only, and the [custom integration](https://github.com/OpenDisplay/Home_Assistant_Integration) discovers Wi-Fi devices by mDNS but sets a device up over Bluetooth first. A Wi-Fi-only HomePlate may therefore not be usable from Home Assistant.
+
+Because dithering happens on the client, the client must know the panel's dimensions and color scheme. It reads both from the device config.
 
 ## Known Limitations
 
-This is an MVP. Several things are intentionally out of scope for the first release; they will be revisited based on usage.
+This is a work in progress. Several things are intentionally out of scope; they will be revisited based on usage.
 
-- **Wi-Fi only.** No BLE transport. (BLE is supported by the OpenDisplay protocol but adds significant flash / power cost on the classic ESP32 the Inkplate uses.)
-- **No encryption / authentication.** OpenDisplay's optional AES-128 challenge-response (`0x0050`) is not implemented. Anyone on the same LAN can push images to your HomePlate. Treat this like an unauthenticated TRMNL: fine on a trusted home network, not safe to expose externally.
-- **Read-only configuration over OpenDisplay.** The device answers `READ_CONFIG` (`0x0040`) with the minimum 4-packet TLV blob py-opendisplay's parser requires (SYSTEM, MANUFACTURER, POWER, DISPLAY), populated with panel dimensions, color scheme, partial-update flag, and the configured deep-sleep interval. The optional packets (LED, SENSOR, TOUCH, WIFI, SECURITY, etc.) are omitted. `READ_FW_VERSION` (`0x0043`) still returns a bare ACK. `WRITE_CONFIG` / `WRITE_CONFIG_CHUNK` (`0x0041`/`0x0042`) are not implemented — use HomePlate's existing setup portal / MQTT entities for configuration instead.
+- **Wi-Fi only, so not a conforming display.** The standard requires every display to advertise and serve over BLE. HomePlate does neither (BLE adds significant flash / power cost on the classic ESP32 the Inkplate uses), so it does not claim conformance: it reports `proto_minor` 8. Everything else a display must do is implemented.
+- **No encryption / authentication.** The OpenDisplay security extension is not implemented. Anyone on the same LAN can push images to your HomePlate. Treat this like an unauthenticated TRMNL: fine on a trusted home network, not safe to expose externally.
+- **Read-only configuration.** The config is generated from the board the firmware was built for. Config writes (`0x0041`/`0x0042`) are refused as read-only and config clear (`0x0045`) is refused — use HomePlate's existing setup portal / MQTT entities for configuration instead.
+- **One client connection per wake cycle.** The device serves the first client that connects and goes back to sleep when that client disconnects, whether or not it uploaded an image. A client that reads the config on one connection and uploads on a second will miss the device.
+- **One image per wake cycle.** After an upload the device refreshes and goes back to sleep. Client-pushed updates while the device is asleep do not work — by design, this is what makes long battery life possible.
+- **An upload must be exactly one frame** in the advertised color scheme. A short upload, or a compressed upload whose declared size is not the frame size, is refused and nothing is drawn.
 - **Color scheme per board, with caveats:**
-  - **B&W grayscale boards** (5, 5v2, 6, 6v2, 6 Plus, 6 Plus v2, 6 Flick, 10, 10v2) report `GRAYSCALE_16` (4 bits per pixel, 16 levels). The server dithers to 16 levels; HomePlate downsamples each received 4-bit value to the panel's native 3-bit grayscale (`>> 1`) for the render.
-  - **Inkplate 6 COLOR** (7-color ACeP) reports `BWGBRY` (the OpenDisplay 6-color scheme). The server dithers to the 6-color palette (black/white/yellow/red/blue/green) and HomePlate maps each received nibble to the matching `INKPLATE_*` color constant. **The panel's 7th color (orange) is unused** — the OpenDisplay basic/Flex color schemes don't define it.
+  - **B&W grayscale boards** (5, 5v2, 6, 6v2, 6 Plus, 6 Plus v2, 6 Flick, 10, 10v2) report `GRAY16` (4 bits per pixel, 16 levels). The client dithers to 16 levels; HomePlate downsamples each received 4-bit value to the panel's native 3-bit grayscale (`>> 1`) for the render.
+  - **Inkplate 6 COLOR** (7-color ACeP) reports `BWGBRY` (the OpenDisplay 6-color scheme). The client dithers to the 6-color palette (black/white/yellow/red/blue/green) and HomePlate maps each received nibble to the matching `INKPLATE_*` color constant. **The panel's 7th color (orange) is unused** — the standard color schemes don't define it.
 - **Full refresh only.** No partial-update support (`0x0076`). Every image is a full panel refresh.
-- **One image per wake cycle.** The device only listens for `Listen Seconds` after wake; after that it sleeps until the next scheduled wake. Server-pushed updates while the device is asleep do not work — by design, this is what makes long battery life possible.
-- **No LED commands** (`0x0073` flash) — not applicable to Inkplate panels.
+- **Nothing beyond image upload.** LED, buzzer, deep-sleep, power-off, reboot, firmware-update and every other optional command is answered with a refusal (`FF` + the command's low byte).
 
 ## Testing locally
 
-A small Python test script lives in [opendisplay-test/](opendisplay-test/) — it pushes a single image to a HomePlate without needing Home Assistant or any other controller. Useful for verifying the firmware end-to-end and as a known-good reference for the wire protocol. See [opendisplay-test/README.md](opendisplay-test/README.md) for usage.
+A small Python test script lives in [opendisplay-test/](opendisplay-test/) — it pushes a single image to a HomePlate without needing Home Assistant or any other controller, using py-opendisplay's own client. Useful for verifying the firmware end-to-end. See [opendisplay-test/README.md](opendisplay-test/README.md) for usage.
 
 ```sh
 cd opendisplay-test
 ./opendisplay_test.py inkplate10.png
 ```
 
-Watch the device serial output (`pio device monitor -e <board>`) for the `[OD]` log lines: you should see the START, periodic DATA frames being acknowledged, the END, the decompression size, and the panel refresh.
+Watch the device serial output (`pio device monitor -e <board>`) for the `[OD]` log lines: you should see the config read, the START, the END, the decompression size, and the panel refresh.
+
+The protocol logic itself is covered by native unit tests with byte-exact expectations, which need no hardware:
+
+```sh
+pio test -e native -f test_opendisplay
+```
+
+## Updating the protocol
+
+OpenDisplay does not publish a device-side library, so the protocol is implemented here by hand. When upstream changes:
+
+1. Compare [`opendisplay_proto.h`](lib/libhomeplate/src/opendisplay_proto.h) against upstream `opendisplay_protocol.h`, and the packet offsets in [`opendisplay_config.cpp`](lib/libhomeplate/src/opendisplay_config.cpp) against upstream `opendisplay_structs.h`. Both HomePlate files name the upstream revision they were transcribed from.
+2. Re-read section 11.1 of `opendisplay_protocol.h` ("the standard": what a display must do) against [`opendisplay_session.cpp`](lib/libhomeplate/src/opendisplay_session.cpp).
+3. Update the expected bytes in [`test/test_opendisplay`](test/test_opendisplay/test_opendisplay.cpp) from the upstream headers, not from the changed code.
+4. Raise the py-opendisplay version in [`opendisplay-test/requirements.txt`](opendisplay-test/requirements.txt) and run the test script against a device.
