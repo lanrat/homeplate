@@ -19,11 +19,10 @@
 //                       render and the framebuffer accepts gray 0-7
 //                       directly via drawPixel().
 //
-// If a controller refuses our advertised color scheme it can fall back to
-// uploading a 1-bit MONO bitplane — the session inspects the upload size
-// and the renderer handles that case too. (HomePlate also has its own
-// native dithering kernels for non-OpenDisplay image paths; controllers
-// here pre-dither server-side, so we don't redither on-device.)
+// A frame must be exactly the advertised size in the advertised scheme;
+// the session refuses anything else. (HomePlate also has its own native
+// dithering kernels for non-OpenDisplay image paths; controllers here
+// pre-dither server-side, so we don't redither on-device.)
 
 ODInkplateRenderer::ODInkplateRenderer()
     : w_(E_INK_WIDTH),
@@ -121,29 +120,15 @@ static void render4bpp(const uint8_t *buf, uint32_t len, uint16_t W, uint16_t H,
 
 bool ODInkplateRenderer::renderImage(const uint8_t *buf, uint32_t len)
 {
-    // Format auto-detection from byte count. The renderer's preferred
-    // format is what we advertise to controllers (via caps()), but if a
-    // controller chose to send a different (typically smaller) bit depth
-    // — e.g. a controller that doesn't support GRAYSCALE_16 falling back
-    // to MONO — we still want to render what arrived rather than treat
-    // the bytes as the wrong format.
-    od::ImageFormat actualFmt = fmt_;
-    const uint32_t pixels   = (uint32_t)w_ * h_;
-    const uint32_t bytesMono   = pixels / 8;
-    const uint32_t bytes4bpp   = pixels / 2;
-    if (len == bytesMono && fmt_ != od::ImageFormat::Monochrome1bppMSB) {
-        Serial.printf("[OD] received %u bytes (matches MONO), rendering as 1bpp\n",
-                      (unsigned)len);
-        actualFmt = od::ImageFormat::Monochrome1bppMSB;
-    } else if (len == bytes4bpp && fmt_ == od::ImageFormat::Monochrome1bppMSB) {
-        // Build doesn't currently support 4bpp on this board; will fall
-        // through to the default arm below and render as mono with the
-        // top bit of each byte.
-    } else if (len < expected_) {
-        Serial.printf("[OD] short image: got %u bytes, expected %u\n",
+    // The session only hands over complete frames in the format this
+    // renderer advertises; an upload of any other size is refused before it
+    // gets here.
+    if (len != expected_) {
+        Serial.printf("[OD] frame is %u bytes, expected %u; not rendering\n",
                       (unsigned)len, (unsigned)expected_);
-        // Render what we have anyway — partial images still better than blank.
+        return false;
     }
+    const od::ImageFormat actualFmt = fmt_;
 
     displayStart();
 

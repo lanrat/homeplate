@@ -3,31 +3,23 @@
 #include "opendisplay_wifi.h"
 #include "opendisplay_panel.h"
 #include "opendisplay_session.h"
+#include "opendisplay_proto.h"
 
 #include <Arduino.h>
 
-// HomePlate's OpenDisplay (Flex profile) activity — WiFi LAN device side.
+// HomePlate's OpenDisplay activity — the display side, over WiFi LAN.
 //
 // Flow per wake cycle:
 //   1. Start TCP listener on plateCfg.odListenPort + advertise mDNS
 //      _opendisplay._tcp.local.
 //   2. Block up to plateCfg.odListenSec waiting for a controller (HA,
 //      py-opendisplay host, etc.) to connect.
-//   3. If a connection arrives, run the direct-write session: accept
-//      0x70/0x71/0x72 commands, accumulate the image, render it on the
-//      Inkplate.
+//   3. If a connection arrives, run the session: answer the identity and
+//      config reads, accept one full-frame upload (0x70/0x71/0x72, plain or
+//      zlib-compressed) and render it on the Inkplate.
 //   4. Tear down and let the normal sleep path take over.
 //
-// Known limitations in this MVP (see opendisplay.md):
-//   - WiFi only, no BLE.
-//   - No encryption / authentication.
-//   - Read-only config; READ_CONFIG / READ_FW_VERSION get bare ACKs.
-//     Controllers that strictly require config data may not work.
-//   - Monochrome bitplane rendering only; color/grayscale schemes are
-//     not yet mapped to Inkplate palette.
-//   - Uncompressed direct-write only; compressed transfers are rejected
-//     (limits image size to what fits in a single uncompressed upload).
-//   - Full refresh only; no partial updates.
+// What is and is not implemented is listed in opendisplay.md.
 
 static void odLog(const char *m)
 {
@@ -121,6 +113,16 @@ bool openDisplayActivity()
         return false;
     }
 
+    // What we tell controllers about ourselves. This build serves WiFi
+    // only; the standard also requires BLE, so it does not claim
+    // conformance (see od::DeviceInfo::conformsToStandard).
+    od::DeviceInfo info;
+    od::setFirmwareVersion(info, VERSION);
+    info.communicationModes = od::COMM_MODE_WIFI;
+    info.conformsToStandard = false;
+    info.deepSleepSec = (uint32_t)plateCfg.sleepMinutes * 60;
+    transport.setInfoTxt(info);
+
     // Publish the v1 MSD blob via mDNS TXT so controllers can read
     // battery / temperature / status without opening a TCP connection.
     char msdHex[29];
@@ -138,11 +140,10 @@ bool openDisplayActivity()
     }
 
     ODInkplateRenderer renderer;
-    // Per-frame inactivity timeout. 15s is generous for a slow LAN +
-    // chunked transfers up to ~125 KB. deepSleepSec is advertised in the
-    // READ_CONFIG response so controllers know when to come back.
-    bool ok = od::runSession(transport, renderer, odLog, 15000,
-                             (uint32_t)plateCfg.sleepMinutes * 60);
+    // The LAN idle timeout: a client that sends nothing for this long is
+    // dropped. It does not run while the panel refreshes.
+    bool ok = od::runSession(transport, renderer, odLog,
+                             od::LAN_READ_TIMEOUT_S * 1000UL, info);
     transport.end();
 
     if (ok) {
