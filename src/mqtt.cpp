@@ -517,6 +517,7 @@ static const ConfigEntity configEntities[] = {
   // key            name                   icon                            comp              type         valPtr                            valSize                                  min max    unit   options       sens   applyFn        diag
   {"sleep_min",    "Sleep Minutes",       "mdi:timer-sand",               HC_NUMBER,        CT_U16,      &plateCfg.sleepMinutes,           0,                                       1, 1440,  "min",   nullptr,      false, nullptr,       false},
   {"quick_sleep",  "Quick Sleep Seconds", "mdi:timer",                    HC_NUMBER,        CT_U16,      &plateCfg.quickSleepSec,          0,                                       0, 86400, "s",     nullptr,      false, nullptr,       false},
+  {"always_on",    "Always On",           "mdi:power-plug",               HC_SWITCH,        CT_BOOL,     &plateCfg.alwaysOn,               0,                                       0, 0,     nullptr, nullptr,      false, nullptr,       false},
   {"def_activity", "Default Activity",    "mdi:application",              HC_SELECT,        CT_ENUM_STR, plateCfg.defaultActivityStr,      sizeof(plateCfg.defaultActivityStr),     0, 0,     nullptr, activityOpts, false, nullptr,       false},
   {"image_url",    "Image URL",           "mdi:link-variant",             HC_TEXT,          CT_STR,      plateCfg.imageUrl,                sizeof(plateCfg.imageUrl),               0, 0,     nullptr, nullptr,      false, nullptr,       false},
   {"trmnl_url",    "TRMNL URL",           "mdi:link-variant",             HC_TEXT,          CT_STR,      plateCfg.trmnlUrl,                sizeof(plateCfg.trmnlUrl),               0, 0,     nullptr, nullptr,      false, nullptr,       false},
@@ -801,13 +802,17 @@ static void publishAllActionStates()
   }
 }
 
-static void subscribeActionCommands()
+// Returns the packetId of the last SUBSCRIBE sent (0 if none was queued).
+static uint16_t subscribeActionCommands()
 {
   char cmdTopic[128];
+  uint16_t lastId = 0;
   for (size_t i = 0; i < actionEntitiesCount; i++) {
     actionCmdTopic(cmdTopic, sizeof(cmdTopic), actionEntities[i].key);
-    mqttClient.subscribe(cmdTopic, 1);
+    uint16_t id = mqttClient.subscribe(cmdTopic, 1);
+    if (id != 0) lastId = id;
   }
+  return lastId;
 }
 
 // Returns true if the topic matched an action entity.
@@ -1050,6 +1055,10 @@ void connectToMqtt(void *params)
   }
 }
 
+// packetId of the last SUBSCRIBE sent by onMqttConnect; 0 once acknowledged.
+// Only touched on the MQTT client task.
+static uint16_t lastConnectSubscribeId = 0;
+
 void onMqttConnect(bool sessionPresent)
 {
   mqttFailed = false;
@@ -1062,7 +1071,9 @@ void onMqttConnect(bool sessionPresent)
   Serial.println(packetIdSub);
 
   subscribeConfigCommands();
-  subscribeActionCommands();
+  // The broker answers SUBSCRIBEs in order, so the SUBACK for this last one
+  // means every subscription made here is in place (see onMqttSubscribe).
+  lastConnectSubscribeId = subscribeActionCommands();
 
   if (!sleepBoot || (bootCount % MQTT_RESEND_CONFIG_EVERY) == 0) {
     sendHAConfig();
@@ -1099,6 +1110,11 @@ void onMqttSubscribe(uint16_t packetId, const espMqttClientTypes::SubscribeRetur
     else if (DEBUG_PRINT)
       Serial.printf("[MQTT] Subscribe acknowledged: packetId: %u qos: %s\n", packetId,
                     espMqttClientTypes::subscribeReturncodeToString(returncodes[i]));
+  }
+  if (lastConnectSubscribeId != 0 && packetId == lastConnectSubscribeId)
+  {
+    lastConnectSubscribeId = 0;
+    sleepOnMQTTSubscribed();
   }
 }
 
