@@ -10,6 +10,8 @@ HomePlate uses a WiFi captive portal for configuration. No `config.h` file is re
 
 Visit the [HomePlate Web Installer](https://lanrat.github.io/homeplate/) in Chrome or Edge on desktop. Select your board variant, connect your Inkplate via USB, and click **Install**. No development tools required. Pre-built firmware is also available on the [Releases](https://github.com/lanrat/homeplate/releases) page.
 
+> USB-C cable: Some Inkplate boards are not detected over a USB-C to USB-C cable (no serial port appears, even though the board powers on). Use a USB-A to USB-C cable instead (with an adapter or hub if needed). The board should then show up as a CH340 serial device (/dev/cu.usbserial-* on macOS, /dev/ttyUSB* on Linux, a COM port on Windows).
+
 #### Option B: PlatformIO (for developers)
 
 Install [PlatformIO](https://platformio.org/) and flash via USB. See the [Development Guide](developing.md) for full build and flash instructions.
