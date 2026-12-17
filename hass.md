@@ -234,8 +234,8 @@ Settings that previously could only be changed through the WiFiManager setup por
 | Timezone | text | `timezone` | POSIX TZ string | immediate (no reboot) |
 | Guest WiFi SSID | text | `qr_name` | up to 64 chars | next GuestWifi render |
 | Guest WiFi Password | text (password) | `qr_pass` | up to 64 chars | next GuestWifi render |
-| Reboot | button (diagnostic) | `cmd/reboot` | — | immediate |
-| Enter Setup Mode | button (diagnostic) | `cmd/setup_mode` | — | reboots into WiFiManager portal |
+| Reboot | button (diagnostic) | `cmd/reboot/set` | — | immediately if awake, else on next wake |
+| Enter Setup Mode | button (diagnostic) | `cmd/setup_mode/set` | — | reboots into WiFiManager portal (immediately if awake, else on next wake) |
 
 **Note on Show Update Time:** if your image server sends `ETag` or
 `Last-Modified`, HomePlate skips the render entirely when the image hasn't
@@ -246,7 +246,7 @@ only advances on refreshes that actually redrew something.
 
 - State (retained): `homeplate/<node>/config/<key>/state` — raw scalar (e.g. `30`, `Atkinson`, `ON`).
 - Command: `homeplate/<node>/config/<key>/set` — same scalar form HA publishes.
-- Button command: `homeplate/<node>/cmd/reboot`, `homeplate/<node>/cmd/setup_mode` — payload ignored (HA sends `PRESS`).
+- Button command (retained): `homeplate/<node>/cmd/reboot/set`, `homeplate/<node>/cmd/setup_mode/set` — any non-empty payload presses the button (HA sends `PRESS`). The device clears the retained press when it next connects after the restart. The older topics without `/set` (`homeplate/<node>/cmd/reboot`, `homeplate/<node>/cmd/setup_mode`) still work for automations that publish to them directly.
 
 **Excluded by design** (require reboot or are network-critical, so they stay portal-only): `hostname`, static IP fields, MQTT broker host/port/credentials, NTP server, OTA enable.
 
@@ -258,9 +258,17 @@ only advances on refreshes that actually redrew something.
 
 The HomePlate sleeps deeply between renders, so commands sent while it's offline need to survive on the broker. The discovery payload tells HA to publish all config commands with `retain: true`, and the device picks them up on the next subscribe.
 
-- **Sleep-wake:** the device honors retained `/set` commands on connect — that's the path your HA changes take.
-- **Fresh boot** (power-on, WiFiManager portal save, HA Reboot button, watchdog): retained `/set` commands are *ignored* and cleared from the broker. NVS wins. This prevents a portal-saved value from being immediately overwritten by a stale HA command that's been sitting on the broker.
-- **Edge case:** if you change a config in HA and then immediately fire the Reboot button before the device's next wake, the change is lost on the fresh-boot clear. Wait one sleep cycle between the change and a manual reboot.
+- **Wake or ordinary boot** (deep-sleep wake, power-on, reset, reflash, HA Reboot button): the device honors retained `/set` commands on connect — that's the path your HA changes take.
+- **After a WiFiManager portal save:** retained config `/set` commands are *ignored* and cleared from the broker. NVS wins. This prevents a portal-saved value from being immediately overwritten by a stale HA command that's been sitting on the broker.
+
+**Reboot and Enter Setup Mode** are retained too, so a press while the device sleeps takes effect on its next wake. A press made long ago still takes effect at the next wake. On battery, a stale Enter Setup Mode press keeps the device in the portal for up to 15 minutes.
+
+So that a press can never restart the device in a loop, retained button presses are *cleared*, never acted on, for the whole boot that follows:
+
+- a restart caused by one of these buttons,
+- a WiFiManager portal save.
+
+A press that reaches the device live during that boot still works. One made while it was restarting, or delivered only when it reconnects to the broker later in that boot, is cleared with the stale one, so press it again. Firmware up to v1.2.6 listened on the topics without `/set` and did not retain presses, so going back to it can't loop on a press left on the `/set` topics.
 
 After every wake the device holds 200ms after subscribing before publishing its current state, so HA's optimistic UI update isn't immediately clobbered by an echoed pre-command value. It also holds 250ms before starting the boot-time default activity (when MQTT is configured), giving the broker a window to deliver any retained activity action so the user's HA-side action runs immediately instead of after the default.
 

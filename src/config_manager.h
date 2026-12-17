@@ -108,3 +108,11 @@ bool consumeForcePortalFlag();
 // save, not on every cold boot.
 void setPortalSavedFlag(bool v);
 bool consumePortalSavedFlag();
+
+// One-shot "this restart was requested by an MQTT Reboot / Enter Setup Mode
+// button" NVS flag, set just before that restart. Consumed (cleared) on the
+// first MQTT connect afterwards; for the rest of that boot the device then
+// clears retained button presses instead of acting on them, so the press that
+// caused the restart can never restart it again.
+void setButtonRestartFlag(bool v);
+bool consumeButtonRestartFlag();

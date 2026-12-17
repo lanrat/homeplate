@@ -127,8 +127,18 @@ static char state_topic_low_battery_alert[128];
 static char topic_dither_options[128];
 
 // Forward decls for config-entity helpers defined further below.
+// Reboot / Enter Setup Mode button command topics. HA publishes presses to
+// the /set topics, retained, so a press made while the device sleeps is
+// delivered on the next wake. They are deliberately new topics: firmware up to
+// v1.2.6 subscribes to the legacy topics below and restarts on any payload
+// without clearing it, so a retained press on a topic it knows would restart a
+// downgraded device in a loop. It never subscribes to the /set topics, so a
+// retained press left there is inert to it. The legacy topics stay subscribed
+// for user automations that publish to them directly.
 static char btnRebootTopic[128];
 static char btnSetupTopic[128];
+static char btnRebootLegacyTopic[128];
+static char btnSetupLegacyTopic[128];
 static void sendConfigDiscovery(JsonDocument &deviceInfo, char *buff, size_t buffSz);
 
 static void initMqttTopics()
@@ -150,8 +160,12 @@ static void initMqttTopics()
   snprintf(topic_dither_options, sizeof(topic_dither_options),
            "homeplate/%s/dither/options", plateCfg.mqttNodeId);
   snprintf(btnRebootTopic, sizeof(btnRebootTopic),
-           "homeplate/%s/cmd/reboot", plateCfg.mqttNodeId);
+           "homeplate/%s/cmd/reboot/set", plateCfg.mqttNodeId);
   snprintf(btnSetupTopic, sizeof(btnSetupTopic),
+           "homeplate/%s/cmd/setup_mode/set", plateCfg.mqttNodeId);
+  snprintf(btnRebootLegacyTopic, sizeof(btnRebootLegacyTopic),
+           "homeplate/%s/cmd/reboot", plateCfg.mqttNodeId);
+  snprintf(btnSetupLegacyTopic, sizeof(btnSetupLegacyTopic),
            "homeplate/%s/cmd/setup_mode", plateCfg.mqttNodeId);
 }
 
@@ -674,6 +688,9 @@ static void publishConfigButtons(JsonDocument &deviceInfo, char *buff, size_t bu
     doc["unique_id"] = uniqueId;
     doc["name"] = "Reboot";
     doc["command_topic"] = btnRebootTopic;
+    // Retain so a press made while the device sleeps is delivered on the next
+    // wake. See handleCmdButton() for how it is kept from firing twice.
+    doc["retain"] = true;
     doc["payload_press"] = "PRESS";
     doc["device_class"] = "restart";
     doc["entity_category"] = "diagnostic";
@@ -691,6 +708,7 @@ static void publishConfigButtons(JsonDocument &deviceInfo, char *buff, size_t bu
     doc["unique_id"] = uniqueId;
     doc["name"] = "Enter Setup Mode";
     doc["command_topic"] = btnSetupTopic;
+    doc["retain"] = true;
     doc["payload_press"] = "PRESS";
     doc["entity_category"] = "diagnostic";
     doc["icon"] = "mdi:cog-play";
@@ -867,6 +885,8 @@ static void subscribeConfigCommands()
   }
   mqttClient.subscribe(btnRebootTopic, 1);
   mqttClient.subscribe(btnSetupTopic, 1);
+  mqttClient.subscribe(btnRebootLegacyTopic, 1);
+  mqttClient.subscribe(btnSetupLegacyTopic, 1);
 }
 
 // Return true if the topic was handled by the config command dispatcher.
@@ -988,24 +1008,52 @@ static bool handleConfigCommand(const char *topic, const char *payload, size_t l
   return false;
 }
 
-static bool handleCmdButton(const char *topic, const char *payload, size_t len)
+// Set for the whole boot that follows a button restart or a portal save (see
+// onMqttConnect). Only touched on the MQTT client task.
+static bool btnIgnoreRetained = false;
+static bool btnGuardChecked = false;
+
+// Reboot / Enter Setup Mode. A press is retained on the broker, and this
+// handler restarts without clearing it: espMqttClient's publish() only queues,
+// and the client task that would send a clear is the one running this
+// callback. Instead the restart sets the btn_restart flag, and for the whole
+// next boot retained presses are cleared, not acted on. So the press that
+// caused a restart can never cause another, whatever order the broker
+// delivers retained messages in.
+static bool handleCmdButton(const char *topic, const char *payload, size_t len, bool isRetained)
 {
-  if (strcmp(topic, btnRebootTopic) == 0)
+  bool setup;
+  if (strcmp(topic, btnRebootTopic) == 0 || strcmp(topic, btnRebootLegacyTopic) == 0)
+    setup = false;
+  else if (strcmp(topic, btnSetupTopic) == 0 || strcmp(topic, btnSetupLegacyTopic) == 0)
+    setup = true;
+  else
+    return false;
+
+  // A retained-clear (ours, echoed back, or anyone's). Not a press.
+  if (len == 0)
+    return true;
+
+  const char *what = setup ? "Setup mode" : "Reboot";
+
+  // Retained presses this boot are left over from the restart that started
+  // it (or predate a portal save). A press made in HA while the device was
+  // restarting is cleared with them; pressing again works. Live presses
+  // (retain flag unset) still act.
+  if (isRetained && btnIgnoreRetained)
   {
-    Serial.println("[MQTT][CMD] Reboot requested via MQTT");
-    vTaskDelay(500 / portTICK_PERIOD_MS);
-    ESP.restart();
+    Serial.printf("[MQTT][CMD] %s: clearing stale retained press on %s\n", what, topic);
+    mqttClient.publish(topic, 1, true, "");
     return true;
   }
-  if (strcmp(topic, btnSetupTopic) == 0)
-  {
-    Serial.println("[MQTT][CMD] Setup mode requested via MQTT");
+
+  Serial.printf("[MQTT][CMD] %s requested via MQTT (%s)\n", what, topic);
+  if (setup)
     setForcePortalFlag(true);
-    vTaskDelay(500 / portTICK_PERIOD_MS);
-    ESP.restart();
-    return true;
-  }
-  return false;
+  setButtonRestartFlag(true);
+  vTaskDelay(500 / portTICK_PERIOD_MS);
+  ESP.restart();
+  return true;
 }
 
 static void sendConfigDiscovery(JsonDocument &deviceInfo, char *buff, size_t buffSz)
@@ -1063,6 +1111,18 @@ void onMqttConnect(bool sessionPresent)
   Serial.print("[MQTT] Session present: ");
   Serial.println(sessionPresent);
 
+  // Decide once per boot, before subscribing, whether retained Reboot / Setup
+  // Mode presses are stale (see handleCmdButton). The flag is consumed here,
+  // not at boot, so it survives a setup-portal boot (which never connects)
+  // and the sleeps after a portal timeout, until a connect can see the press.
+  if (!btnGuardChecked)
+  {
+    btnGuardChecked = true;
+    btnIgnoreRetained = consumeButtonRestartFlag() || portalSaveReboot;
+    if (btnIgnoreRetained)
+      Serial.println("[MQTT] Boot after a button restart or portal save: clearing retained button presses");
+  }
+
   uint16_t packetIdSub = mqttClient.subscribe(mqttActionTopic, 2);
   Serial.print("[MQTT] Subscribing at QoS 2, packetId: ");
   Serial.println(packetIdSub);
@@ -1095,9 +1155,9 @@ void onMqttDisconnect(espMqttClientTypes::DisconnectReason reason)
                 espMqttClientTypes::disconnectReasonToString(reason));
 }
 
-// Fires 23 times per boot (action topic + 13 config commands + 2 buttons + 7
-// action commands), so only say something when the broker actually refuses a
-// subscription — a granted one carries no information.
+// Fires 25 times per boot (action topic + 13 config commands + 2 buttons on
+// 2 topics each + 7 action commands), so only say something when the broker
+// actually refuses a subscription — a granted one carries no information.
 void onMqttSubscribe(uint16_t packetId, const espMqttClientTypes::SubscribeReturncode *returncodes, size_t len)
 {
   for (size_t i = 0; i < len; i++)
@@ -1176,7 +1236,7 @@ void onMqttMessage(const espMqttClientTypes::MessageProperties &properties, cons
   // Dispatch to config/button handlers first (exact topic match). These
   // accept zero-length payloads (e.g. retained-clear for buttons) and return
   // true once a topic matches.
-  if (handleCmdButton(topic, payload, len))
+  if (handleCmdButton(topic, payload, len, properties.retain))
     return;
   if (handleConfigCommand(topic, payload, len, properties.retain))
     return;
