@@ -309,6 +309,42 @@ bool consumePortalSavedFlag()
     return v;
 }
 
+// Set just before an MQTT Reboot / Enter Setup Mode button restarts the device
+// (see mqtt.cpp). NVS for the same reason as portal_saved: it has to survive
+// ESP.restart(), and possibly a setup-portal boot and deep sleeps after it,
+// until the next MQTT connect consumes it.
+void setButtonRestartFlag(bool v)
+{
+    preferences.begin(NVS_NAMESPACE, false);
+    preferences.putBool("btn_restart", v);
+    preferences.end();
+}
+
+bool consumeButtonRestartFlag()
+{
+    preferences.begin(NVS_NAMESPACE, false);
+    bool v = preferences.getBool("btn_restart", false);
+    if (v) {
+        preferences.remove("btn_restart");
+    }
+    preferences.end();
+    return v;
+}
+
+bool consumeFirmwareChanged()
+{
+    preferences.begin(NVS_NAMESPACE, false);
+    String last = preferences.getString("fw_version", "");
+    bool changed = (last != VERSION);
+    if (changed) {
+        preferences.putString("fw_version", VERSION);
+    }
+    preferences.end();
+    if (changed)
+        Serial.printf("[CONFIG] firmware changed: %s -> %s\n", last.length() ? last.c_str() : "(unrecorded)", VERSION);
+    return changed;
+}
+
 // ---- WiFiManager ----
 
 bool startWiFiManager(bool forcePortal)
