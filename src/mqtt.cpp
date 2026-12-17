@@ -689,7 +689,7 @@ static void publishConfigButtons(JsonDocument &deviceInfo, char *buff, size_t bu
     doc["name"] = "Reboot";
     doc["command_topic"] = btnRebootTopic;
     // Retain so a press made while the device sleeps is delivered on the next
-    // wake; handleCmdButton() clears it before acting (see there).
+    // wake. See handleCmdButton() for how it is kept from firing twice.
     doc["retain"] = true;
     doc["payload_press"] = "PRESS";
     doc["device_class"] = "restart";
@@ -1008,100 +1008,18 @@ static bool handleConfigCommand(const char *topic, const char *payload, size_t l
   return false;
 }
 
-// ---- Reboot / Enter Setup Mode buttons ----
-//
-// A press is retained on the broker (see publishConfigButtons), so it must be
-// cleared before the device restarts, or the next connect would deliver it
-// again and restart the device in a loop. Clearing means publishing an empty
-// retained message, and espMqttClient's publish() only queues it: the client
-// task, which also runs this message callback, sends it from its loop. So the
-// callback cannot clear and restart by itself. It queues the clear and
-// returns; buttonRestartTask waits for the broker's PUBACK and only then
-// restarts. If the PUBACK never comes, the device does not restart and the
-// press stays on the broker, to be retried on the next connect.
-//
-// Two guards back this up: an empty payload (our own clear, echoed back) never
-// acts, and the first connect after a button restart, a portal save or a
-// firmware change ignores and clears retained presses instead of acting on
-// them (see onMqttConnect).
-
-#define BTN_CLEAR_ACK_TIMEOUT_MS 5000
-#define BTN_MAX_PENDING_CLEARS 4 // one per button topic
-
-static portMUX_TYPE btnMux = portMUX_INITIALIZER_UNLOCKED;
-static uint16_t btnPendingClears[BTN_MAX_PENDING_CLEARS];
-static size_t btnPendingClearCount;
-static bool btnRestartPending;   // buttonRestartTask is running
-static bool btnRestartCommitted; // buttonRestartTask has decided to restart
-static bool btnWantPortal;
-
-// Set for the first connect of a boot whose retained presses are stale (see
+// Set for the whole boot that follows a button restart or a portal save (see
 // onMqttConnect). Only touched on the MQTT client task.
 static bool btnIgnoreRetained = false;
-static bool btnFirstConnectDone = false;
+static bool btnGuardChecked = false;
 
-// Called from onMqttPublish (client task) for every PUBACK.
-static void btnOnPublishAck(uint16_t packetId)
-{
-  taskENTER_CRITICAL(&btnMux);
-  for (size_t i = 0; i < btnPendingClearCount; i++)
-  {
-    if (btnPendingClears[i] == packetId)
-    {
-      btnPendingClears[i] = btnPendingClears[--btnPendingClearCount];
-      break;
-    }
-  }
-  taskEXIT_CRITICAL(&btnMux);
-}
-
-static void btnResetPending()
-{
-  taskENTER_CRITICAL(&btnMux);
-  btnPendingClearCount = 0;
-  btnWantPortal = false;
-  btnRestartPending = false;
-  taskEXIT_CRITICAL(&btnMux);
-}
-
-static void buttonRestartTask(void *)
-{
-  unsigned long start = millis();
-  bool portal = false;
-  bool acked = false;
-  while (true)
-  {
-    taskENTER_CRITICAL(&btnMux);
-    acked = (btnPendingClearCount == 0);
-    portal = btnWantPortal;
-    if (acked)
-      btnRestartCommitted = true;
-    taskEXIT_CRITICAL(&btnMux);
-    if (acked || !mqttClient.connected() || millis() - start > BTN_CLEAR_ACK_TIMEOUT_MS)
-      break;
-    vTaskDelay(50 / portTICK_PERIOD_MS);
-  }
-
-  if (!acked)
-  {
-    Serial.println("[MQTT][CMD][WARNING] button press not cleared on broker, not restarting; "
-                   "a retained press is retried on the next connect");
-    btnResetPending();
-    vTaskDelete(NULL);
-    return;
-  }
-
-  // Write the flags only now: had we given up instead, a stray force_portal
-  // flag would send some later, unrelated boot into the portal.
-  if (portal)
-    setForcePortalFlag(true);
-  setButtonRestartFlag(true);
-  Serial.printf("[MQTT][CMD] Button press cleared on broker, %s\n",
-                portal ? "restarting into setup mode" : "rebooting");
-  vTaskDelay(200 / portTICK_PERIOD_MS); // let serial flush
-  ESP.restart();
-}
-
+// Reboot / Enter Setup Mode. A press is retained on the broker, and this
+// handler restarts without clearing it: espMqttClient's publish() only queues,
+// and the client task that would send a clear is the one running this
+// callback. Instead the restart sets the btn_restart flag, and for the whole
+// next boot retained presses are cleared, not acted on. So the press that
+// caused a restart can never cause another, whatever order the broker
+// delivers retained messages in.
 static bool handleCmdButton(const char *topic, const char *payload, size_t len, bool isRetained)
 {
   bool setup;
@@ -1112,75 +1030,29 @@ static bool handleCmdButton(const char *topic, const char *payload, size_t len, 
   else
     return false;
 
-  // Our own retained clear echoed back by the subscription, or a clear from
-  // somewhere else. Not a press.
+  // A retained-clear (ours, echoed back, or anyone's). Not a press.
   if (len == 0)
     return true;
 
   const char *what = setup ? "Setup mode" : "Reboot";
 
-  // A stale press: clear it and do nothing, so it cannot loop. A genuine
-  // press made in the same window is lost too; pressing again works.
+  // Retained presses this boot are left over from the restart that started
+  // it (or predate a portal save). A press made in HA while the device was
+  // restarting is cleared with them; pressing again works. Live presses
+  // (retain flag unset) still act.
   if (isRetained && btnIgnoreRetained)
   {
-    Serial.printf("[MQTT][CMD] %s: ignoring stale retained press on %s, clearing it\n", what, topic);
+    Serial.printf("[MQTT][CMD] %s: clearing stale retained press on %s\n", what, topic);
     mqttClient.publish(topic, 1, true, "");
     return true;
   }
 
-  // Once buttonRestartTask has committed to a restart, a late press is left
-  // on the broker; the next boot's first connect treats it as stale.
-  taskENTER_CRITICAL(&btnMux);
-  bool committed = btnRestartCommitted;
-  taskEXIT_CRITICAL(&btnMux);
-  if (committed)
-  {
-    Serial.printf("[MQTT][CMD] %s: restart already under way, ignoring press\n", what);
-    return true;
-  }
-
   Serial.printf("[MQTT][CMD] %s requested via MQTT (%s)\n", what, topic);
-
-  // Clear the press even when this delivery is live (retain flag unset): HA
-  // publishes it retained, so the broker holds a copy either way.
-  uint16_t id = mqttClient.publish(topic, 1, true, "");
-  if (id == 0)
-  {
-    Serial.printf("[MQTT][CMD][WARNING] could not queue clear for %s, not restarting\n", topic);
-    return true;
-  }
-
-  bool tracked = false;
-  bool startTask = false;
-  taskENTER_CRITICAL(&btnMux);
-  if (btnPendingClearCount < BTN_MAX_PENDING_CLEARS)
-  {
-    btnPendingClears[btnPendingClearCount++] = id;
-    tracked = true;
-    if (setup)
-      btnWantPortal = true;
-    if (!btnRestartPending)
-    {
-      btnRestartPending = true;
-      startTask = true;
-    }
-  }
-  taskEXIT_CRITICAL(&btnMux);
-  if (!tracked)
-  {
-    Serial.printf("[MQTT][CMD][WARNING] too many pending button clears, ignoring press on %s\n", topic);
-    return true;
-  }
-
-  // Keep a timer wake from sleeping before the restart.
-  delaySleep(10);
-
-  if (startTask &&
-      xTaskCreate(buttonRestartTask, "btn_restart", 4096, NULL, 1, NULL) != pdPASS)
-  {
-    Serial.println("[MQTT][CMD][ERROR] could not start restart task, not restarting");
-    btnResetPending();
-  }
+  if (setup)
+    setForcePortalFlag(true);
+  setButtonRestartFlag(true);
+  vTaskDelay(500 / portTICK_PERIOD_MS);
+  ESP.restart();
   return true;
 }
 
@@ -1239,27 +1111,16 @@ void onMqttConnect(bool sessionPresent)
   Serial.print("[MQTT] Session present: ");
   Serial.println(sessionPresent);
 
-  // Retained Reboot / Setup Mode presses are stale on the first connect after
-  // a restart one of them caused, after a portal save, or after a firmware
-  // change (a press left by other firmware, e.g. on the legacy topics, which
-  // firmware up to v1.2.6 never cleared). handleCmdButton clears them without
-  // acting. Later reconnects in the same boot act on them normally. The flags
-  // are consumed here, not at boot, so they survive a setup-portal boot (which
-  // never connects) and the sleeps after a portal timeout, until a connect can
-  // actually see the stale press.
-  if (!btnFirstConnectDone)
+  // Decide once per boot, before subscribing, whether retained Reboot / Setup
+  // Mode presses are stale (see handleCmdButton). The flag is consumed here,
+  // not at boot, so it survives a setup-portal boot (which never connects)
+  // and the sleeps after a portal timeout, until a connect can see the press.
+  if (!btnGuardChecked)
   {
-    btnFirstConnectDone = true;
-    bool buttonRestart = consumeButtonRestartFlag();
-    bool firmwareChanged = consumeFirmwareChanged();
-    btnIgnoreRetained = buttonRestart || firmwareChanged || portalSaveReboot;
+    btnGuardChecked = true;
+    btnIgnoreRetained = consumeButtonRestartFlag() || portalSaveReboot;
     if (btnIgnoreRetained)
-      Serial.printf("[MQTT] First connect after a %s: ignoring retained button presses\n",
-                    buttonRestart ? "button restart" : firmwareChanged ? "firmware change" : "portal save");
-  }
-  else
-  {
-    btnIgnoreRetained = false;
+      Serial.println("[MQTT] Boot after a button restart or portal save: clearing retained button presses");
   }
 
   uint16_t packetIdSub = mqttClient.subscribe(mqttActionTopic, 2);
@@ -1295,8 +1156,8 @@ void onMqttDisconnect(espMqttClientTypes::DisconnectReason reason)
 }
 
 // Fires 25 times per boot (action topic + 13 config commands + 2 buttons on
-// 2 topics each + 7 action commands), so only say something when the broker actually refuses a
-// subscription — a granted one carries no information.
+// 2 topics each + 7 action commands), so only say something when the broker
+// actually refuses a subscription — a granted one carries no information.
 void onMqttSubscribe(uint16_t packetId, const espMqttClientTypes::SubscribeReturncode *returncodes, size_t len)
 {
   for (size_t i = 0; i < len; i++)
@@ -1318,7 +1179,6 @@ void onMqttSubscribe(uint16_t packetId, const espMqttClientTypes::SubscribeRetur
 // message. Runs on the client task.
 void onMqttPublish(uint16_t packetId)
 {
-  btnOnPublishAck(packetId);
   taskENTER_CRITICAL(&pendingAckMux);
   for (size_t i = 0; i < pendingAckCount; i++)
   {

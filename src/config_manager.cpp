@@ -1,6 +1,5 @@
 #include <WiFiManager.h>
 #include <Preferences.h>
-#include <mutex>
 #include <esp_mac.h>
 #include <qrcode.h>
 #include "homeplate.h"
@@ -20,25 +19,6 @@ HomePlateConfig plateCfg;
 
 static Preferences preferences;
 static const char *NVS_NAMESPACE = "homeplate";
-
-// One Preferences object holds one open NVS handle, and it is used from more
-// than one task (setup, the MQTT client task's saveConfig, the MQTT button
-// restart task). Without this lock, one task's end() closes the handle another
-// is still writing through, and its writes fail silently. Every begin/end pair
-// goes through prefsBegin/prefsEnd.
-static std::mutex prefsMutex;
-
-static void prefsBegin(bool readOnly)
-{
-    prefsMutex.lock();
-    preferences.begin(NVS_NAMESPACE, readOnly);
-}
-
-static void prefsEnd()
-{
-    preferences.end();
-    prefsMutex.unlock();
-}
 
 // ---- NVS helpers ----
 
@@ -161,7 +141,7 @@ void loadConfig()
     plateCfg.enableOta = ENABLE_OTA;
 
     // Load from NVS (overrides compile-time defaults)
-    prefsBegin(true); // read-only
+    preferences.begin(NVS_NAMESPACE, true); // read-only
 
     loadString("hostname", plateCfg.hostname, sizeof(plateCfg.hostname), plateCfg.hostname);
     loadString("static_ip", plateCfg.staticIp, sizeof(plateCfg.staticIp), plateCfg.staticIp);
@@ -193,7 +173,7 @@ void loadConfig()
 
     plateCfg.configured = preferences.getBool("configured", false);
 
-    prefsEnd();
+    preferences.end();
 
     // Compute derived defaults
     if (strlen(plateCfg.mqttDeviceName) == 0)
@@ -227,7 +207,7 @@ void saveConfig()
     Serial.println("[CONFIG] Saving config to NVS:");
     logConfig();
 
-    prefsBegin(false); // read-write
+    preferences.begin(NVS_NAMESPACE, false); // read-write
 
     saveString("hostname", plateCfg.hostname);
     saveString("static_ip", plateCfg.staticIp);
@@ -258,7 +238,7 @@ void saveConfig()
     preferences.putBool("enable_ota", plateCfg.enableOta);
     preferences.putBool("configured", true);
 
-    prefsEnd();
+    preferences.end();
     Serial.println("[CONFIG] Config saved to NVS");
 }
 
@@ -289,19 +269,19 @@ void applyTimezone()
 
 void setForcePortalFlag(bool v)
 {
-    prefsBegin(false);
+    preferences.begin(NVS_NAMESPACE, false);
     preferences.putBool("force_portal", v);
-    prefsEnd();
+    preferences.end();
 }
 
 bool consumeForcePortalFlag()
 {
-    prefsBegin(false);
+    preferences.begin(NVS_NAMESPACE, false);
     bool v = preferences.getBool("force_portal", false);
     if (v) {
         preferences.remove("force_portal");
     }
-    prefsEnd();
+    preferences.end();
     return v;
 }
 
@@ -313,19 +293,19 @@ bool consumeForcePortalFlag()
 // whereas NVS survival is unambiguous.
 void setPortalSavedFlag(bool v)
 {
-    prefsBegin(false);
+    preferences.begin(NVS_NAMESPACE, false);
     preferences.putBool("portal_saved", v);
-    prefsEnd();
+    preferences.end();
 }
 
 bool consumePortalSavedFlag()
 {
-    prefsBegin(false);
+    preferences.begin(NVS_NAMESPACE, false);
     bool v = preferences.getBool("portal_saved", false);
     if (v) {
         preferences.remove("portal_saved");
     }
-    prefsEnd();
+    preferences.end();
     return v;
 }
 
@@ -335,34 +315,20 @@ bool consumePortalSavedFlag()
 // until the next MQTT connect consumes it.
 void setButtonRestartFlag(bool v)
 {
-    prefsBegin(false);
+    preferences.begin(NVS_NAMESPACE, false);
     preferences.putBool("btn_restart", v);
-    prefsEnd();
+    preferences.end();
 }
 
 bool consumeButtonRestartFlag()
 {
-    prefsBegin(false);
+    preferences.begin(NVS_NAMESPACE, false);
     bool v = preferences.getBool("btn_restart", false);
     if (v) {
         preferences.remove("btn_restart");
     }
-    prefsEnd();
+    preferences.end();
     return v;
-}
-
-bool consumeFirmwareChanged()
-{
-    prefsBegin(false);
-    String last = preferences.getString("fw_version", "");
-    bool changed = (last != VERSION);
-    if (changed) {
-        preferences.putString("fw_version", VERSION);
-    }
-    prefsEnd();
-    if (changed)
-        Serial.printf("[CONFIG] firmware changed: %s -> %s\n", last.length() ? last.c_str() : "(unrecorded)", VERSION);
-    return changed;
 }
 
 // ---- WiFiManager ----

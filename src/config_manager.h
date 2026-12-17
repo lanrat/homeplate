@@ -111,14 +111,8 @@ bool consumePortalSavedFlag();
 
 // One-shot "this restart was requested by an MQTT Reboot / Enter Setup Mode
 // button" NVS flag, set just before that restart. Consumed (cleared) on the
-// first MQTT connect afterwards, which then ignores and clears any retained
-// button press instead of acting on it, so a press whose retained clear did
-// not stick can never restart the device in a loop.
+// first MQTT connect afterwards; for the rest of that boot the device then
+// clears retained button presses instead of acting on them, so the press that
+// caused the restart can never restart it again.
 void setButtonRestartFlag(bool v);
 bool consumeButtonRestartFlag();
-
-// True when the firmware VERSION differs from the one recorded in NVS by the
-// previous call (or none was recorded, as on an upgrade from firmware that
-// predates this), and records the current one. Called once, on the first MQTT
-// connect, so a retained button press left by other firmware is not acted on.
-bool consumeFirmwareChanged();
